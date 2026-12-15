@@ -134,6 +134,48 @@ async function downloadTelegramFile(ctx, fileId) {
   return Buffer.from(arrayBuffer);
 }
 
+async function sendNexfarDecisions(ctx, decisions) {
+  const fmt = (v) => (v != null && Number.isFinite(v) ? `R$ ${v.toFixed(2).replace('.', ',')}` : 'N/D');
+
+  for (const dec of decisions || []) {
+    const decId = savePriceDecision(dec);
+    const decKb = new InlineKeyboard();
+    const labLabel = dec.lab ? ` [${dec.lab}]` : '';
+
+    const dLines = [
+      `💰 PROMOCOES / OFERTAS — ${dec.matchedTitle}${labLabel}`,
+      `• Pedido original: ${dec.item.quantidade} un a ${fmt(dec.normalPrice)}`,
+    ];
+
+    const promos = dec.promoOptions?.length ? dec.promoOptions : dec.promoOption ? [dec.promoOption] : [];
+    promos.forEach((p, idx) => {
+      const shortName = (p.name || 'Promocao').slice(0, 32);
+      if (p.isComboDetail) {
+        dLines.push(`• 🎁 COMBO ${idx + 1} (${p.name}): ${fmt(p.price)}/un`);
+        if (p.comboSummary) dLines.push(`  • ${p.comboSummary}`);
+        decKb.text(`🎁 Combo ${idx + 1}: ${shortName} (${fmt(p.price)})`, `pricedec:${decId}:promo:${idx}`).row();
+      } else {
+        const qtyLabel = Math.max(p.minQty || 1, dec.item.quantidade);
+        dLines.push(`• 🔵 Promo ${idx + 1} (${p.name}): ${fmt(p.price)} (min: ${p.minQty || 1} un)`);
+        decKb.text(`🔵 Promo ${idx + 1}: ${qtyLabel} un a ${fmt(p.price)}`, `pricedec:${decId}:promo:${idx}`).row();
+      }
+    });
+
+    const yellows = dec.yellowOptions?.length ? dec.yellowOptions : dec.bestCondOption ? [dec.bestCondOption] : [];
+    yellows.forEach((y, idx) => {
+      const discLabel = y.discount ? ` (${y.discount})` : '';
+      dLines.push(`• 🟡 Oferta Amarela: a partir de ${y.minQty} un por ${fmt(y.price)}${discLabel}`);
+      decKb.text(`🟡 Oferta: ${y.minQty} un a ${fmt(y.price)}`, `pricedec:${decId}:yellow:${idx}`).row();
+    });
+
+    decKb.text(`💵 Manter ${dec.item.quantidade} un no preco normal (${fmt(dec.normalPrice)})`, `pricedec:${decId}:normal`).row();
+    decKb.text('⏭️ Pular este item', `pricedec:${decId}:skip`);
+
+    dLines.push('', 'Qual opcao voce quer usar?');
+    await ctx.reply(dLines.join('\n'), { reply_markup: decKb });
+  }
+}
+
 async function handleParsedOrder(ctx, order) {
   const record = savePendingOrder(ctx.chat.id, order);
   await ctx.reply(formatOrderSummary(order), {
@@ -322,36 +364,7 @@ bot.callbackQuery(/^both:(.+)$/, async (ctx) => {
       const kb = new InlineKeyboard().text('💳 Ir para Pagamento no Nexfar', 'nexfar_pay');
       await ctx.reply(`💊 NEXFAR:\n${result.message}`, { reply_markup: kb });
 
-      for (const dec of result.decisions || []) {
-        const decId = savePriceDecision(dec);
-        const decKb = new InlineKeyboard();
-        const fmt = (v) => (v != null ? `R$ ${v.toFixed(2).replace('.', ',')}` : 'N/D');
-        const labLabel = dec.lab ? ` [${dec.lab}]` : '';
-        const dLines = [
-          `💰 QUANTIDADE MINIMA — ${dec.matchedTitle}${labLabel}`,
-          `• Pedido original: ${dec.item.quantidade} un a ${fmt(dec.normalPrice)}`,
-        ];
-        if (dec.promoOption) {
-          if (dec.promoOption.isComboDetail) {
-            dLines.push(`• 🎁 COMBO (${dec.promoOption.name}): ${fmt(dec.promoOption.price)}/un`);
-            if (dec.promoOption.comboSummary) {
-              dLines.push(`  • ${dec.promoOption.comboSummary}`);
-            }
-            decKb.text(`🎁 Colocar 1x Combo (${dec.promoOption.name})`, `pricedec:${decId}:promo`).row();
-          } else {
-            dLines.push(`• 🔵 Promocao (${dec.promoOption.name}): ${fmt(dec.promoOption.price)} (minimo: ${dec.promoOption.minQty} un)`);
-            decKb.text(`🔵 Aumentar p/ ${dec.promoOption.minQty} un na Promocao (${fmt(dec.promoOption.price)})`, `pricedec:${decId}:promo`).row();
-          }
-        }
-        if (dec.bestCondOption) {
-          dLines.push(`• 🟣 Melhor Condicao: ${fmt(dec.bestCondOption.price)} (minimo: ${dec.bestCondOption.minQty} un)`);
-          decKb.text(`🟣 Aumentar p/ ${dec.bestCondOption.minQty} un (${fmt(dec.bestCondOption.price)})`, `pricedec:${decId}:bestcond`).row();
-        }
-        decKb.text(`💵 Manter ${dec.item.quantidade} un no preco normal (${fmt(dec.normalPrice)})`, `pricedec:${decId}:normal`).row();
-        decKb.text('⏭️ Pular este item', `pricedec:${decId}:skip`);
-        dLines.push('', 'O que voce prefere fazer?');
-        await ctx.reply(dLines.join('\n'), { reply_markup: decKb });
-      }
+      await sendNexfarDecisions(ctx, result.decisions);
     } catch (err) {
       await ctx.api.deleteMessage(ctx.chat.id, stNex.message_id).catch(() => {});
       await ctx.reply(`Erro no Nexfar: ${err.message}`);
@@ -434,50 +447,18 @@ bot.callbackQuery(/^nexfar:(.+)$/, async (ctx) => {
       }
     }
 
-    // Envia perguntas interativas para itens com quantidade minima (Promocao Azul ou Melhor Condicao)
-    for (const dec of result.decisions || []) {
-      const decId = savePriceDecision(dec);
-      const decKb = new InlineKeyboard();
-      const fmt = (v) => (v != null ? `R$ ${v.toFixed(2).replace('.', ',')}` : 'N/D');
-      const labLabel = dec.lab ? ` [${dec.lab}]` : '';
-
-      const dLines = [
-        `💰 QUANTIDADE MINIMA — ${dec.matchedTitle}${labLabel}`,
-        `• Pedido original: ${dec.item.quantidade} un a ${fmt(dec.normalPrice)}`,
-      ];
-
-      if (dec.promoOption) {
-        if (dec.promoOption.isComboDetail) {
-          dLines.push(`• 🎁 COMBO (${dec.promoOption.name}): ${fmt(dec.promoOption.price)}/un`);
-          if (dec.promoOption.comboSummary) {
-            dLines.push(`  • ${dec.promoOption.comboSummary}`);
-          }
-          decKb.text(`🎁 Colocar 1x Combo (${dec.promoOption.name})`, `pricedec:${decId}:promo`).row();
-        } else {
-          dLines.push(`• 🔵 Promocao (${dec.promoOption.name}): ${fmt(dec.promoOption.price)} (minimo: ${dec.promoOption.minQty} un)`);
-          decKb.text(`🔵 Aumentar p/ ${dec.promoOption.minQty} un na Promocao (${fmt(dec.promoOption.price)})`, `pricedec:${decId}:promo`).row();
-        }
-      }
-      if (dec.bestCondOption) {
-        dLines.push(`• 🟣 Melhor Condicao: ${fmt(dec.bestCondOption.price)} (minimo: ${dec.bestCondOption.minQty} un)`);
-        decKb.text(`🟣 Aumentar p/ ${dec.bestCondOption.minQty} un (${fmt(dec.bestCondOption.price)})`, `pricedec:${decId}:bestcond`).row();
-      }
-
-      decKb.text(`💵 Manter ${dec.item.quantidade} un no preco normal (${fmt(dec.normalPrice)})`, `pricedec:${decId}:normal`).row();
-      decKb.text('⏭️ Pular este item', `pricedec:${decId}:skip`);
-
-      dLines.push('', 'O que voce prefere fazer?');
-      await ctx.reply(dLines.join('\n'), { reply_markup: decKb });
-    }
+    // Envia perguntas interativas para itens com promocoes azuis (1 ou varias) ou ofertas amarelas
+    await sendNexfarDecisions(ctx, result.decisions);
   } catch (err) {
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(`Erro no Nexfar: ${err.message}`);
   }
 });
 
-bot.callbackQuery(/^pricedec:([^:]+):(promo|bestcond|normal|skip)$/, async (ctx) => {
+bot.callbackQuery(/^pricedec:([^:]+):(promo|bestcond|yellow|normal|skip)(?::(\d+))?$/, async (ctx) => {
   const decId = ctx.match[1];
   const choice = ctx.match[2];
+  const optionIdx = ctx.match[3] !== undefined ? Number(ctx.match[3]) : 0;
   const dec = getPriceDecision(decId);
 
   if (!dec) {
@@ -496,7 +477,7 @@ bot.callbackQuery(/^pricedec:([^:]+):(promo|bestcond|normal|skip)$/, async (ctx)
 
   const statusMsg = await ctx.reply(`⏳ Lancando ${dec.matchedTitle} no Nexfar...`);
   try {
-    const res = await executePriceDecision(dec, choice);
+    const res = await executePriceDecision(dec, choice, optionIdx);
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(res.message);
   } catch (err) {

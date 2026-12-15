@@ -657,13 +657,140 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
 }
 
 /**
- * Inspeciona a promocao azul ("Promocoes" / Rebaixa) de um card.
- * - Se o preco na promocao for mais caro que o normal, fecha e retorna null.
- * - Se for mais barato, entra em SELECIONAR PRODUTOS -> marca ESTOQUE DISPONIVEL + Pesquisa Avancada ->
- *   pesquisa o produto -> le preco exato e Qtd Minima.
- * - Se `addIfMeetsMin` for true e `qty >= minQty`, ja lanca dentro da promocao.
+ * Clica no "X" do canto superior direito do modal mais recente no Nexfar.
  */
-async function inspectOrBuyInBluePromo(page, cardLocator, chosen, qty, { addIfMeetsMin = true, forceQty = null } = {}) {
+async function clickTopRightDialogX(page) {
+  const clicked = await page.evaluate(() => {
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+    const topDialog = dialogs[dialogs.length - 1] || document;
+    const dRect = topDialog.getBoundingClientRect();
+    const btns = Array.from(topDialog.querySelectorAll('button, [role="button"], svg'));
+    const topRight = btns
+      .map((el) => ({ el, r: el.getBoundingClientRect() }))
+      .filter(({ r }) => r.width > 0 && r.height > 0 && r.width < 60 && r.top - dRect.top < 90 && dRect.right - r.right < 120)
+      .sort((a, b) => b.r.right - a.r.right)[0];
+    if (topRight) {
+      (topRight.el.closest('button, [role="button"]') || topRight.el).click();
+      return true;
+    }
+    return false;
+  });
+  if (!clicked) await page.keyboard.press('Escape');
+  await page.waitForTimeout(800);
+}
+
+/**
+ * Inspeciona o modal amarelo de Ofertas / Escalonamento (ex: 30-119 -> R$ 3,23; 120-9999999 -> R$ 2,69).
+ * Retorna lista de faixas mais baratas que o preco normal, deduplicadas pela menor oferta de cada quantidade minima.
+ */
+async function inspectYellowOffers(page, cardLocator, chosen, targetQty) {
+  const yellowBadge = cardLocator
+    .locator('.promotion-badge:not(.combo), [class*="offer" i], button:has-text("Oferta"), button:has-text("CONDI")')
+    .first();
+
+  let opened = false;
+  if (await yellowBadge.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await yellowBadge.click().catch(() => {});
+    await page.waitForTimeout(900);
+    opened = await page.locator('[role="dialog"], .MuiDialog-paper').last().isVisible({ timeout: 1500 }).catch(() => false);
+  }
+
+  if (!opened) {
+    if (
+      chosen.bestCondMinQty > targetQty &&
+      Number.isFinite(chosen.bestCondPrice) &&
+      Number.isFinite(chosen.normalPrice) &&
+      chosen.bestCondPrice < chosen.normalPrice
+    ) {
+      return [
+        {
+          minQty: chosen.bestCondMinQty,
+          price: chosen.bestCondPrice,
+          finalPrice: null,
+          discount: '',
+          rowIdx: -1,
+        },
+      ];
+    }
+    return [];
+  }
+
+  const rawRows = await page.evaluate(() => {
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+    const dlg = dialogs[dialogs.length - 1] || document;
+    const trs = Array.from(dlg.querySelectorAll('tbody tr, table tr'));
+    const out = [];
+    for (let i = 0; i < trs.length; i++) {
+      const text = (trs[i].innerText || '').trim();
+      const qtyMatch = text.match(/(\d+)\s*-\s*\d+/);
+      const prices = [...text.matchAll(/R\$\s*([\d.]+,\d{2})/g)].map((m) => m[1]);
+      if (!qtyMatch || prices.length === 0) continue;
+      const minQty = Number.parseInt(qtyMatch[1], 10);
+      const discMatch = text.match(/([\d.,]+%)/);
+      out.push({
+        rowIdx: i,
+        minQty,
+        priceRaw: prices[0],
+        finalPriceRaw: prices[prices.length - 1],
+        discount: discMatch ? discMatch[1] : '',
+      });
+    }
+    return out;
+  });
+
+  await clickTopRightDialogX(page);
+
+  const byMinQty = new Map();
+  for (const r of rawRows) {
+    const price = parseBrlNumber(r.priceRaw);
+    const finalPrice = parseBrlNumber(r.finalPriceRaw);
+    if (!Number.isFinite(price)) continue;
+    if (Number.isFinite(chosen.normalPrice) && price >= chosen.normalPrice) continue;
+    if (r.minQty <= 1 && targetQty >= 1) continue;
+
+    const existing = byMinQty.get(r.minQty);
+    if (!existing || price < existing.price) {
+      byMinQty.set(r.minQty, {
+        minQty: r.minQty,
+        price,
+        finalPrice: Number.isFinite(finalPrice) ? finalPrice : null,
+        discount: r.discount,
+        rowIdx: r.rowIdx,
+      });
+    }
+  }
+
+  if (
+    chosen.bestCondMinQty > targetQty &&
+    Number.isFinite(chosen.bestCondPrice) &&
+    Number.isFinite(chosen.normalPrice) &&
+    chosen.bestCondPrice < chosen.normalPrice &&
+    !byMinQty.has(chosen.bestCondMinQty)
+  ) {
+    byMinQty.set(chosen.bestCondMinQty, {
+      minQty: chosen.bestCondMinQty,
+      price: chosen.bestCondPrice,
+      finalPrice: null,
+      discount: '',
+      rowIdx: -1,
+    });
+  }
+
+  return Array.from(byMinQty.values()).sort((a, b) => a.minQty - b.minQty);
+}
+
+/**
+ * Inspeciona TODAS as promocoes azuis ("Promocoes" / Rebaixa / Combos) de um card.
+ * - Se houver mais de 1 promocao azul (ex: Dipirona com 3 promocoes), inspeciona TODAS e pergunta no Telegram.
+ * - Se `forceRowIdx != null`, executa diretamente aquela linha especifica da tabela.
+ */
+async function inspectOrBuyInBluePromo(
+  page,
+  cardLocator,
+  chosen,
+  qty,
+  { addIfMeetsMin = true, forceQty = null, forceRowIdx = null, hasCheaperYellow = false } = {}
+) {
   const promoBadge = cardLocator.locator('.promotion-badge.combo').first();
   if (!(await promoBadge.isVisible({ timeout: 1500 }).catch(() => false))) {
     return null;
@@ -674,263 +801,255 @@ async function inspectOrBuyInBluePromo(page, cardLocator, chosen, qty, { addIfMe
   if (!(await modal.isVisible({ timeout: 4000 }).catch(() => false))) {
     return null;
   }
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(900);
 
-  // Le linhas da tabela "Promocoes disponiveis"
-  const promoInfo = await modal.evaluate((el) => {
-    const text = el.innerText || '';
-    const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
-    const nameMatch = text.match(/([A-Z]\s*-\s*[^\n]+)/);
-    return {
-      name: nameMatch ? nameMatch[1].trim() : 'Promocao Rebaixa',
-      tablePriceRaw: priceMatch ? priceMatch[1] : '',
-    };
+  const clickTopRightX = () => clickTopRightDialogX(page);
+
+  // Le TODAS as linhas da tabela "Promocoes disponiveis"
+  const promoRows = await modal.evaluate((el) => {
+    const trs = Array.from(el.querySelectorAll('tbody tr, table tr'));
+    const out = [];
+    for (let i = 0; i < trs.length; i++) {
+      const text = (trs[i].innerText || '').trim();
+      const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
+      const hasDetails = /VER DETALHES/i.test(text);
+      const hasSelect = /SELECIONAR PRODUTOS/i.test(text);
+      if (!hasDetails && !hasSelect) continue;
+      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+      const name =
+        lines.find((l) => /^[A-Z]\s*-/.test(l)) ||
+        lines.find((l) => l.length > 5 && !/^\d{6,}$/.test(l) && !/^(COMBO|FLEX[ÍI]VEL|R\$|\+)/i.test(l)) ||
+        'Promocao';
+      out.push({
+        rowIdx: i,
+        name,
+        isComboDetail: hasDetails,
+        tablePriceRaw: priceMatch ? priceMatch[1] : '',
+      });
+    }
+    return out;
   });
 
-  const tablePrice = parseBrlNumber(promoInfo.tablePriceRaw);
-
-  // Se o preco da promocao ja for mais caro que o normal (e nao estamos forcando compra), fecha e usa fora
-  if (!forceQty && Number.isFinite(tablePrice) && Number.isFinite(chosen.normalPrice) && tablePrice >= chosen.normalPrice) {
-    await page.keyboard.press('Escape');
-    await page.waitForTimeout(400);
+  if (promoRows.length === 0) {
+    await clickTopRightX();
     return null;
   }
 
-  // Fecha o modal superior clicando no "X" do canto superior direito
-  const clickTopRightX = async () => {
-    const clicked = await page.evaluate(() => {
-      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
-      const topDialog = dialogs[dialogs.length - 1] || document;
-      const dRect = topDialog.getBoundingClientRect();
-      const btns = Array.from(topDialog.querySelectorAll('button, [role="button"], svg'));
-      const topRight = btns
-        .map((el) => ({ el, r: el.getBoundingClientRect() }))
-        .filter(({ r }) => r.width > 0 && r.height > 0 && r.width < 60 && r.top - dRect.top < 90 && dRect.right - r.right < 120)
-        .sort((a, b) => b.r.right - a.r.right)[0];
-      if (topRight) {
-        (topRight.el.closest('button, [role="button"]') || topRight.el).click();
-        return true;
-      }
-      return false;
-    });
-    if (!clicked) await page.keyboard.press('Escape');
-    await page.waitForTimeout(800);
-  };
+  const processRow = async (rowInfo, shouldBuy) => {
+    const tablePrice = parseBrlNumber(rowInfo.tablePriceRaw);
+    const tr = modal.locator('tbody tr, table tr').nth(rowInfo.rowIdx);
 
-  // Caso 1: Promocao tipo COMBO ("+ VER DETALHES", ex: R - COMBO FLOMICIN)
-  const detailsBtn = modal.locator('button:has-text("VER DETALHES")').first();
-  if (await detailsBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-    await detailsBtn.click();
-    await page.waitForTimeout(1600);
+    if (rowInfo.isComboDetail) {
+      const detailsBtn = tr.locator('button:has-text("VER DETALHES")').first();
+      if (!(await detailsBtn.isVisible({ timeout: 2000 }).catch(() => false))) return null;
+      await detailsBtn.click();
+      await page.waitForTimeout(1500);
 
-    const comboSummary = await page.evaluate(() => {
-      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
-      const comboRoot = dialogs[dialogs.length - 1] || document;
-      const text = comboRoot.innerText || '';
-      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-      const items = [];
-      for (let i = 0; i < lines.length; i++) {
-        if (/^\d{4,7}$/.test(lines[i]) && lines[i + 1]) {
-          const itemTitle = lines[i + 1];
-          const slice = lines.slice(i, i + 12).join(' ');
-          const finalPrice = slice.match(/Final:\s*(R\$\s*[\d.]+,\d{2})/i)?.[1] || '';
-          const units = slice.match(/(\d+\s*UNIDADES)/i)?.[1] || '';
-          items.push(`${itemTitle}${units ? ` (${units})` : ''}${finalPrice ? ` — ${finalPrice}` : ''}`);
+      const comboSummary = await page.evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+        const comboRoot = dialogs[dialogs.length - 1] || document;
+        const text = comboRoot.innerText || '';
+        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+        const items = [];
+        for (let i = 0; i < lines.length; i++) {
+          if (/^\d{4,7}$/.test(lines[i]) && lines[i + 1]) {
+            const itemTitle = lines[i + 1];
+            const slice = lines.slice(i, i + 12).join(' ');
+            const finalPrice = slice.match(/Final:\s*(R\$\s*[\d.]+,\d{2})/i)?.[1] || '';
+            const units = slice.match(/(\d+\s*UNIDADES)/i)?.[1] || '';
+            items.push(`${itemTitle}${units ? ` (${units})` : ''}${finalPrice ? ` — ${finalPrice}` : ''}`);
+          }
         }
-      }
-      return items.join('\n  • ');
-    });
+        return items.join('\n  • ');
+      });
 
-    if (forceQty) {
-      // Usuario escolheu colocar o combo no Telegram -> preenche quantidade de combos (ex: 1) la embaixo
-      const comboDialog = page.locator('[role="dialog"], .MuiDialog-paper').last();
-      const comboQtyInp = comboDialog.locator('input[type="number"]').last();
-      if (await comboQtyInp.isVisible({ timeout: 3000 }).catch(() => false)) {
-        await comboQtyInp.click();
-        await comboQtyInp.fill(String(forceQty));
-        await comboQtyInp.press('Enter');
-        await comboQtyInp.blur();
-        await page.waitForTimeout(1200);
+      if (shouldBuy && forceQty) {
+        const comboDialog = page.locator('[role="dialog"], .MuiDialog-paper').last();
+        const comboQtyInp = comboDialog.locator('input[type="number"]').last();
+        if (await comboQtyInp.isVisible({ timeout: 3000 }).catch(() => false)) {
+          await comboQtyInp.click();
+          await comboQtyInp.fill(String(forceQty));
+          await comboQtyInp.press('Enter');
+          await comboQtyInp.blur();
+          await page.waitForTimeout(1200);
+        }
+        await clickTopRightX();
+        return {
+          addedInPromo: true,
+          isComboDetail: true,
+          rowIdx: rowInfo.rowIdx,
+          name: rowInfo.name,
+          price: tablePrice,
+          minQty: forceQty,
+          qtyUsed: forceQty,
+        };
       }
-      // Aperta no X da tela do combo e depois no X de "Promocoes disponiveis"
-      await clickTopRightX();
+
       await clickTopRightX();
       return {
-        addedInPromo: true,
+        addedInPromo: false,
         isComboDetail: true,
-        name: promoInfo.name,
+        rowIdx: rowInfo.rowIdx,
+        name: rowInfo.name,
         price: tablePrice,
-        minQty: forceQty,
-        qtyUsed: forceQty,
+        minQty: 1,
+        comboSummary,
       };
     }
 
-    // Fecha no X da tela do combo e depois no X de "Promocoes disponiveis" para voltar a tela normal
-    await clickTopRightX();
+    const selectBtn = tr.locator('button:has-text("SELECIONAR PRODUTOS")').first();
+    if (!(await selectBtn.isVisible({ timeout: 2000 }).catch(() => false))) return null;
+
+    await selectBtn.click();
+    await page.waitForTimeout(1600);
+
+    try {
+      const stockOpt = page.locator('label:has-text("ESTOQUE DISPONÍVEL"), label:has-text("ESTOQUE DISPONIVEL")').last();
+      if (await stockOpt.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await stockOpt.click();
+        await page.waitForTimeout(500);
+      }
+    } catch {}
+
+    try {
+      const advLabel = page.locator('label:has-text("Pesquisa Avançada"), label:has-text("Pesquisa Avancada")').last();
+      if (await advLabel.isVisible({ timeout: 2000 }).catch(() => false)) {
+        const cb = advLabel.locator('input[type="checkbox"]').first();
+        const checked = (await cb.count()) > 0 ? await cb.isChecked() : false;
+        if (!checked) {
+          await advLabel.click();
+          await page.waitForTimeout(500);
+        }
+      }
+    } catch {}
+
+    const firstWord = normalizeText(chosen.title).split(' ')[0] || '';
+    const searchInp = page.locator('input[placeholder="Pesquisar"]').last();
+    if (await searchInp.isVisible({ timeout: 2500 }).catch(() => false)) {
+      await searchInp.click();
+      await searchInp.fill(firstWord);
+      await searchInp.press('Enter');
+      const searchBtn = page.locator('button:has-text("PESQUISAR")').last();
+      if (await searchBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await searchBtn.click();
+      }
+      await page.waitForTimeout(1600);
+    }
+
+    const targetTokens = normalizeText(chosen.title).split(' ').filter((t) => t.length >= 2).slice(0, 5);
+    const promoCard = await page.evaluate((tokens) => {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+      const mixRoot = dialogs[dialogs.length - 1] || document;
+      const inputs = Array.from(mixRoot.querySelectorAll('input[type="number"]'));
+
+      let best = null;
+      for (let i = 0; i < inputs.length; i++) {
+        const inp = inputs[i];
+        if (inp.disabled) continue;
+        const card = inp.closest('.MuiCard-root, .MuiPaper-root, .MuiCardContent-root') || inp.parentElement?.parentElement;
+        if (!card) continue;
+        const text = card.innerText || '';
+        const upper = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+        const hits = tokens.filter((t) => upper.includes(t)).length;
+        if (!best || hits > best.hits) {
+          const minMatch = text.match(/Qtd\s*M[ií]nima\s*(\d+)\s*un/i);
+          const finalMatch = text.match(/Final:\s*R\$\s*([\d.]+,\d{2})/i);
+          const priceMatch = finalMatch || text.match(/R\$\s*([\d.]+,\d{2})/i);
+          best = {
+            inpIdx: i,
+            hits,
+            minQty: minMatch ? Number.parseInt(minMatch[1], 10) : 1,
+            priceRaw: priceMatch ? priceMatch[1] : '',
+          };
+        }
+      }
+      return best;
+    }, targetTokens);
+
+    if (!promoCard || promoCard.hits < 2) {
+      await clickTopRightX();
+      return {
+        addedInPromo: false,
+        isComboDetail: false,
+        rowIdx: rowInfo.rowIdx,
+        name: rowInfo.name,
+        price: tablePrice,
+        minQty: 1,
+      };
+    }
+
+    const promoPrice = parseBrlNumber(promoCard.priceRaw) || tablePrice;
+    const minQty = promoCard.minQty || 1;
+    const finalQty = forceQty || qty;
+
+    if (shouldBuy && finalQty >= minQty) {
+      const mixDialog = page.locator('[role="dialog"], .MuiDialog-paper').last();
+      const qtyInp = mixDialog.locator('input[type="number"]').nth(promoCard.inpIdx);
+      await qtyInp.scrollIntoViewIfNeeded();
+      await qtyInp.click();
+      await qtyInp.fill(String(finalQty));
+      await qtyInp.press('Enter');
+      await qtyInp.blur();
+      await page.waitForTimeout(1000);
+
+      const confirmPromoBtn = mixDialog.locator('button:has-text("ADICIONAR"), button:has-text("SALVAR"), button:has-text("CONFIRMAR")').last();
+      if (await confirmPromoBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await confirmPromoBtn.click().catch(() => {});
+        await page.waitForTimeout(1000);
+      }
+      await clickTopRightX();
+
+      return {
+        addedInPromo: true,
+        isComboDetail: false,
+        rowIdx: rowInfo.rowIdx,
+        name: rowInfo.name,
+        price: promoPrice,
+        minQty,
+        qtyUsed: finalQty,
+      };
+    }
+
     await clickTopRightX();
     return {
       addedInPromo: false,
-      isComboDetail: true,
-      name: promoInfo.name,
-      price: tablePrice,
-      minQty: 1,
-      comboSummary,
+      isComboDetail: false,
+      rowIdx: rowInfo.rowIdx,
+      name: rowInfo.name,
+      price: promoPrice,
+      minQty,
     };
+  };
+
+  if (forceRowIdx !== null) {
+    const targetRow = promoRows.find((r) => r.rowIdx === forceRowIdx) || promoRows[0];
+    const res = await processRow(targetRow, true);
+    await clickTopRightX();
+    return res;
   }
 
-  // Caso 2: Promocao FLEXIVEL ("+ SELECIONAR PRODUTOS")
-  const selectBtn = modal.locator('button:has-text("SELECIONAR PRODUTOS")').first();
-  if (!(await selectBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
+  // Se houver MAIS DE 1 promocao azul (ex: Dipirona com 3 promocoes), inspeciona TODAS e pergunta no Telegram!
+  if (promoRows.length > 1) {
+    const inspected = [];
+    for (const r of promoRows.slice(0, 4)) {
+      const res = await processRow(r, false);
+      if (res) inspected.push(res);
+    }
+    await clickTopRightX();
+    return { multiPromos: inspected };
+  }
+
+  const singleRow = promoRows[0];
+  const singleTablePrice = parseBrlNumber(singleRow.tablePriceRaw);
+  if (Number.isFinite(singleTablePrice) && Number.isFinite(chosen.normalPrice) && singleTablePrice >= chosen.normalPrice) {
     await clickTopRightX();
     return null;
   }
 
-  await selectBtn.click();
-  await page.waitForTimeout(1800);
-
-  // Dentro da tela "MIX DE PRODUTOS": marca ESTOQUE DISPONIVEL e Pesquisa Avancada
-  try {
-    const stockOpt = page.locator('label:has-text("ESTOQUE DISPONÍVEL"), label:has-text("ESTOQUE DISPONIVEL")').last();
-    if (await stockOpt.isVisible({ timeout: 2500 }).catch(() => false)) {
-      await stockOpt.click();
-      await page.waitForTimeout(600);
-    }
-  } catch {}
-
-  try {
-    const advLabel = page.locator('label:has-text("Pesquisa Avançada"), label:has-text("Pesquisa Avancada")').last();
-    if (await advLabel.isVisible({ timeout: 2500 }).catch(() => false)) {
-      const cb = advLabel.locator('input[type="checkbox"]').first();
-      const checked = (await cb.count()) > 0 ? await cb.isChecked() : false;
-      if (!checked) {
-        await advLabel.click();
-        await page.waitForTimeout(500);
-      }
-    }
-  } catch {}
-
-  // Pesquisa pelo primeiro nome do produto dentro do MIX DE PRODUTOS
-  const firstWord = normalizeText(chosen.title).split(' ')[0] || '';
-  const searchInp = page.locator('input[placeholder="Pesquisar"]').last();
-  if (await searchInp.isVisible({ timeout: 3000 }).catch(() => false)) {
-    await searchInp.click();
-    await searchInp.fill(firstWord);
-    await searchInp.press('Enter');
-    const searchBtn = page.locator('button:has-text("PESQUISAR")').last();
-    if (await searchBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-      await searchBtn.click();
-    }
-    await page.waitForTimeout(1800);
-  }
-
-  // Encontra o card correspondente DENTRO do modal MIX DE PRODUTOS (nunca na pagina de fundo)
-  const targetTokens = normalizeText(chosen.title).split(' ').filter((t) => t.length >= 2).slice(0, 5);
-  const promoCard = await page.evaluate((tokens) => {
-    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
-    const mixRoot = dialogs[dialogs.length - 1] || document;
-    const inputs = Array.from(mixRoot.querySelectorAll('input[type="number"]'));
-
-    let best = null;
-    for (let i = 0; i < inputs.length; i++) {
-      const inp = inputs[i];
-      if (inp.disabled) continue;
-      const card = inp.closest('.MuiCard-root, .MuiPaper-root, .MuiCardContent-root') || inp.parentElement?.parentElement;
-      if (!card) continue;
-      const text = card.innerText || '';
-      const upper = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
-      const hits = tokens.filter((t) => upper.includes(t)).length;
-      if (!best || hits > best.hits) {
-        const minMatch = text.match(/Qtd\s*M[ií]nima\s*(\d+)\s*un/i);
-        const finalMatch = text.match(/Final:\s*R\$\s*([\d.]+,\d{2})/i);
-        const priceMatch = finalMatch || text.match(/R\$\s*([\d.]+,\d{2})/i);
-        best = {
-          inpIdx: i,
-          hits,
-          minQty: minMatch ? Number.parseInt(minMatch[1], 10) : 1,
-          priceRaw: priceMatch ? priceMatch[1] : '',
-        };
-      }
-    }
-    return best;
-  }, targetTokens);
-
-  // Fecha o modal clicando exatamente no "X" do canto superior direito da barra verde
-  const closeMix = async () => {
-    const clickedTopRightX = await page.evaluate(() => {
-      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
-      const mixRoot = dialogs[dialogs.length - 1] || document;
-      const btns = Array.from(mixRoot.querySelectorAll('button, [role="button"], svg'));
-      const topRight = btns
-        .map((el) => ({ el, r: el.getBoundingClientRect() }))
-        .filter(({ r }) => r.width > 0 && r.height > 0 && r.top >= 0 && r.top < 90 && r.right > window.innerWidth - 120)
-        .sort((a, b) => b.r.right - a.r.right)[0];
-
-      if (topRight) {
-        const target = topRight.el.closest('button, [role="button"]') || topRight.el;
-        target.click();
-        return true;
-      }
-      return false;
-    });
-
-    if (!clickedTopRightX) {
-      await page.keyboard.press('Escape');
-    }
-    await page.waitForTimeout(900);
-  };
-
-  if (!promoCard || promoCard.hits < 2) {
-    await closeMix();
-    return null;
-  }
-
-  const promoPrice = parseBrlNumber(promoCard.priceRaw) || tablePrice;
-  const minQty = promoCard.minQty || 1;
-
-  // Se o preco dentro do MIX for mais caro que o normal, fecha clicando no X e usa fora
-  if (!forceQty && Number.isFinite(promoPrice) && Number.isFinite(chosen.normalPrice) && promoPrice >= chosen.normalPrice) {
-    await closeMix();
-    return null;
-  }
-
-  const finalQty = forceQty || qty;
-
-  // Se atingiu a quantidade minima (ou usuario autorizou aumentar), lanca direto aqui!
-  if ((addIfMeetsMin && finalQty >= minQty) || forceQty) {
-    const mixDialog = page.locator('[role="dialog"], .MuiDialog-paper').last();
-    const qtyInp = mixDialog.locator('input[type="number"]').nth(promoCard.inpIdx);
-    await qtyInp.scrollIntoViewIfNeeded();
-    await qtyInp.click();
-    await qtyInp.fill(String(finalQty));
-    await qtyInp.press('Enter');
-    await qtyInp.blur();
-    await page.waitForTimeout(1000);
-
-    // Tenta clicar em salvar/adicionar da promocao se existir botao no rodape
-    const confirmPromoBtn = mixDialog.locator('button:has-text("ADICIONAR"), button:has-text("SALVAR"), button:has-text("CONFIRMAR")').last();
-    if (await confirmPromoBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-      await confirmPromoBtn.click().catch(() => {});
-      await page.waitForTimeout(1000);
-    }
-    await closeMix();
-
-    return {
-      addedInPromo: true,
-      name: promoInfo.name,
-      price: promoPrice,
-      minQty,
-      qtyUsed: finalQty,
-    };
-  }
-
-  // Quantidade pedida e menor que a Qtd Minima da promocao -> fecha no X e retorna para perguntar no Telegram
-  await closeMix();
-  return {
-    addedInPromo: false,
-    name: promoInfo.name,
-    price: promoPrice,
-    minQty,
-  };
+  const shouldAutoBuy = addIfMeetsMin && !hasCheaperYellow;
+  const singleRes = await processRow(singleRow, shouldAutoBuy);
+  await clickTopRightX();
+  return singleRes;
 }
 
 /**
@@ -946,7 +1065,9 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
     };
   }
 
-  const queries = buildSearchQueries(item.termo_busca);
+  const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+  const isEanSearch = rawEan.length === 13;
+  const queries = isEanSearch ? [rawEan] : buildSearchQueries(item.termo_busca);
   const constraints = extractStrictConstraints(item.termo_busca);
 
   let chosen = null;
@@ -974,6 +1095,14 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
           price: pricing.normalPrice,
         };
       });
+
+      if (isEanSearch) {
+        const exactEanCard = candidates.find((c) => (c.fullText || '').includes(rawEan)) || candidates[0];
+        if (exactEanCard) {
+          chosen = exactEanCard;
+          break;
+        }
+      }
 
       // 1. Trava de associacao (ex: Ceto+beta+neom exige os 3; Ceto+beta exige os 2 e rejeita 3 componentes)
       if (constraints.isCombo && constraints.comboPrefixes.length >= 2) {
@@ -1156,11 +1285,22 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
 
   const cardLocator = page.locator('.MuiCardContent-root').nth(chosen.idx);
 
-  // Verifica Promocao Azul (Rebaixa) se o card tiver badge azul e nao estivermos forcando preco normal
-  let promoOption = null;
+  // 1. Verifica ofertas em amarelo / Melhor condicao (ex: Neosoro R$ 2,69 a partir de 120 un.)
+  let yellowOptions = [];
+  if (!skipMinQtyPrompt) {
+    try {
+      yellowOptions = await inspectYellowOffers(page, cardLocator, chosen, targetQty);
+    } catch {}
+  }
+
+  // 2. Verifica Promocoes Azuis (1 ou varias promocoes: Rebaixa, Combos, etc.)
+  let promoOptions = [];
   if (!skipMinQtyPrompt && chosen.hasBluePromo) {
     try {
-      const promoRes = await inspectOrBuyInBluePromo(page, cardLocator, chosen, targetQty, { addIfMeetsMin: true });
+      const promoRes = await inspectOrBuyInBluePromo(page, cardLocator, chosen, targetQty, {
+        addIfMeetsMin: true,
+        hasCheaperYellow: yellowOptions.length > 0,
+      });
       if (promoRes?.addedInPromo) {
         return {
           ok: true,
@@ -1170,31 +1310,18 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
           price: Number.isFinite(promoRes.price) ? promoRes.price : null,
         };
       }
-      if (promoRes && !promoRes.addedInPromo && (promoRes.isComboDetail || promoRes.minQty > targetQty)) {
-        promoOption = promoRes;
+      if (promoRes?.multiPromos && promoRes.multiPromos.length > 0) {
+        promoOptions = promoRes.multiPromos;
+      } else if (promoRes && !promoRes.addedInPromo) {
+        promoOptions = [promoRes];
       }
     } catch {
       // Se falhar ao abrir promocao, segue com fluxo normal
     }
   }
 
-  // Verifica "Melhor condicao" normal (a partir de N un) mais barata que o preco normal
-  let bestCondOption = null;
-  if (
-    !skipMinQtyPrompt &&
-    chosen.bestCondMinQty > targetQty &&
-    Number.isFinite(chosen.bestCondPrice) &&
-    Number.isFinite(chosen.normalPrice) &&
-    chosen.bestCondPrice < chosen.normalPrice
-  ) {
-    bestCondOption = {
-      price: chosen.bestCondPrice,
-      minQty: chosen.bestCondMinQty,
-    };
-  }
-
-  // Se existe preco mais barato com quantidade minima maior, pergunta no Telegram antes de digitar!
-  if (!skipMinQtyPrompt && (promoOption || bestCondOption)) {
+  // Se existe multiplas promocoes azuis, promocao com qtd minima, ou oferta amarela -> pergunta no Telegram!
+  if (!skipMinQtyPrompt && (promoOptions.length > 0 || yellowOptions.length > 0)) {
     return {
       ok: false,
       decisionNeeded: {
@@ -1203,8 +1330,10 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         matchedTitle: chosen.title,
         lab: chosen.lab || '',
         normalPrice: Number.isFinite(chosen.normalPrice) ? chosen.normalPrice : null,
-        promoOption,
-        bestCondOption,
+        promoOptions,
+        promoOption: promoOptions[0] || null,
+        yellowOptions,
+        bestCondOption: yellowOptions[0] || null,
       },
     };
   }
@@ -1235,7 +1364,7 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
 /**
  * Executa a decisao escolhida pelo representante no Telegram para um item com quantidade minima.
  */
-export async function executePriceDecision(decision, choice) {
+export async function executePriceDecision(decision, choice, optionIdx = 0) {
   const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
   await ensureNexfarLoggedIn(page);
 
@@ -1250,20 +1379,28 @@ export async function executePriceDecision(decision, choice) {
     return { message: `✅ Lancado no preco normal: ${res.matchedTitle}${labLabel} — Qtd: ${decision.item.quantidade}${priceLabel}` };
   }
 
-  if (choice === 'bestcond' && decision.bestCondOption) {
-    const qty = decision.bestCondOption.minQty;
+  if (choice === 'yellow' || (choice === 'bestcond' && decision.bestCondOption)) {
+    const yOpt =
+      (decision.yellowOptions && decision.yellowOptions[optionIdx]) ||
+      decision.bestCondOption;
+    if (!yOpt) return { message: '⚠️ Opcao amarela nao encontrada.' };
+    const qty = Math.max(yOpt.minQty, decision.item.quantidade);
     const res = await addItemToNexfarDraft(page, decision.item, decision.filterState, {
       skipMinQtyPrompt: true,
       forceQuantity: qty,
     });
-    if (!res.ok) return { message: `⚠️ Falha ao lancar na melhor condicao: ${res.reason}` };
+    if (!res.ok) return { message: `⚠️ Falha ao lancar na oferta amarela: ${res.reason}` };
     const labLabel = res.lab ? ` [${res.lab}]` : '';
-    const priceLabel = res.price != null ? ` (R$ ${res.price.toFixed(2).replace('.', ',')})` : '';
-    return { message: `✅ Lancado na Melhor Condicao: ${res.matchedTitle}${labLabel} — Qtd: ${qty}${priceLabel}` };
+    const priceLabel = Number.isFinite(yOpt.price) ? ` (R$ ${yOpt.price.toFixed(2).replace('.', ',')})` : '';
+    return { message: `✅ Lancado na Oferta Amarela: ${res.matchedTitle}${labLabel} — Qtd: ${qty}${priceLabel}` };
   }
 
-  if (choice === 'promo' && decision.promoOption) {
-    const qty = decision.promoOption.minQty;
+  if (choice === 'promo') {
+    const pOpt =
+      (decision.promoOptions && decision.promoOptions[optionIdx]) ||
+      decision.promoOption;
+    if (!pOpt) return { message: '⚠️ Promocao nao encontrada.' };
+    const qty = pOpt.isComboDetail ? Math.max(1, pOpt.minQty || 1) : Math.max(pOpt.minQty || 1, decision.item.quantidade);
     const queries = buildSearchQueries(decision.item.termo_busca);
     const { cards } = await fetchProductCards(page, queries[0], decision.filterState, 1);
     const targetNorm = normalizeText(decision.matchedTitle);
@@ -1274,6 +1411,7 @@ export async function executePriceDecision(decision, choice) {
     const promoRes = await inspectOrBuyInBluePromo(page, cardLoc, { ...match, normalPrice: decision.normalPrice }, qty, {
       addIfMeetsMin: true,
       forceQty: qty,
+      forceRowIdx: pOpt.rowIdx ?? 0,
     });
     if (!promoRes?.addedInPromo) {
       return { message: '⚠️ Nao consegui lancar dentro da promocao. Tente lancar manualmente no Chrome.' };
