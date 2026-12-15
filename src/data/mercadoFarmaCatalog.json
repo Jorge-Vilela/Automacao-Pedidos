@@ -1,0 +1,490 @@
+{
+  "updatedAt": "2026-12-15T19:29:49.650Z",
+  "ems_marcas": [
+    {
+      "nome": "A saúde da mulher",
+      "nome_norm": "A SAUDE DA MULHER",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004817477"
+    },
+    {
+      "nome": "Allexofedrin",
+      "nome_norm": "ALLEXOFEDRIN",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004768571"
+    },
+    {
+      "nome": "Allexofedrin D",
+      "nome_norm": "ALLEXOFEDRIN D",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004705408"
+    },
+    {
+      "nome": "Allexofedrin pediátrico",
+      "nome_norm": "ALLEXOFEDRIN PEDIATRICO",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004770895"
+    },
+    {
+      "nome": "Apevitin BC",
+      "nome_norm": "APEVITIN BC",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004700502"
+    },
+    {
+      "nome": "Benziflex lis",
+      "nome_norm": "BENZIFLEX LIS",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004769639"
+    },
+    {
+      "nome": "Bisuran",
+      "nome_norm": "BISURAN",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004733784"
+    },
+    {
+      "nome": "Alkagel",
+      "nome_norm": "ALKAGEL",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004741970"
+    },
+    {
+      "nome": "Celergin",
+      "nome_norm": "CELERGIN",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004706573"
+    },
+    {
+      "nome": "Clope",
+      "nome_norm": "CLOPE",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004770222"
+    },
+    {
+      "nome": "Complexo B 12 XPE",
+      "nome_norm": "COMPLEXO B 12 XPE",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004772318"
+    },
+    {
+      "nome": "Complexo B",
+      "nome_norm": "COMPLEXO B",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004772301"
+    },
+    {
+      "nome": "Complexo B12",
+      "nome_norm": "COMPLEXO B12",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004772325"
+    },
+    {
+      "nome": "Cystex",
+      "nome_norm": "CYSTEX",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004801216"
+    },
+    {
+      "nome": "Cicatenol",
+      "nome_norm": "CICATENOL",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004754802"
+    },
+    {
+      "nome": "Cloratadd",
+      "nome_norm": "CLORATADD",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004704265"
+    },
+    {
+      "nome": "Destadin",
+      "nome_norm": "DESTADIN",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004726687"
+    },
+    {
+      "nome": "Dimetiliv Max",
+      "nome_norm": "DIMETILIV MAX",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004705446"
+    },
+    {
+      "nome": "Emsexpector",
+      "nome_norm": "EMSEXPECTOR",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004727806"
+    },
+    {
+      "nome": "Endcoff",
+      "nome_norm": "ENDCOFF",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004702346"
+    },
+    {
+      "nome": "Expectuss",
+      "nome_norm": "EXPECTUSS",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004705743"
+    },
+    {
+      "nome": "Fluiteína",
+      "nome_norm": "FLUITEINA",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004726472"
+    },
+    {
+      "nome": "Folifolin",
+      "nome_norm": "FOLIFOLIN",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004794211"
+    },
+    {
+      "nome": "Gerovital",
+      "nome_norm": "GEROVITAL",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004717999"
+    },
+    {
+      "nome": "Diovases",
+      "nome_norm": "DIOVASES",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004756318"
+    },
+    {
+      "nome": "Ibuliv",
+      "nome_norm": "IBULIV",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004746012"
+    },
+    {
+      "nome": "Infralax",
+      "nome_norm": "INFRALAX",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004755502"
+    },
+    {
+      "nome": "Naridrin",
+      "nome_norm": "NARIDRIN",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004714578"
+    },
+    {
+      "nome": "Naridrin Alto Volume",
+      "nome_norm": "NARIDRIN ALTO VOLUME",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004788388"
+    },
+    {
+      "nome": "Glicerin®",
+      "nome_norm": "GLICERIN®",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004702742"
+    },
+    {
+      "nome": "Naratrin",
+      "nome_norm": "NARATRIN",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004787701"
+    },
+    {
+      "nome": "Naridrin Aqua",
+      "nome_norm": "NARIDRIN AQUA",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004742847"
+    },
+    {
+      "nome": "Naridrin H",
+      "nome_norm": "NARIDRIN H",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004721583"
+    },
+    {
+      "nome": "Secrelise",
+      "nome_norm": "SECRELISE",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004776804"
+    },
+    {
+      "nome": "Sominex composto",
+      "nome_norm": "SOMINEX COMPOSTO",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004794082"
+    },
+    {
+      "nome": "Naridrin Jet",
+      "nome_norm": "NARIDRIN JET",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004757933"
+    },
+    {
+      "nome": "Normolax",
+      "nome_norm": "NORMOLAX",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004768496"
+    },
+    {
+      "nome": "Pomaglós",
+      "nome_norm": "POMAGLOS",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004742946"
+    },
+    {
+      "nome": "Sominex melatonina sleep fast",
+      "nome_norm": "SOMINEX MELATONINA SLEEP FAST",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004781815"
+    },
+    {
+      "nome": "Suplevit mulher",
+      "nome_norm": "SUPLEVIT MULHER",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004755458"
+    },
+    {
+      "nome": "Suplevit A-Z",
+      "nome_norm": "SUPLEVIT A-Z",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004775258"
+    },
+    {
+      "nome": "Suplevit A-Z mulher",
+      "nome_norm": "SUPLEVIT A-Z MULHER",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004775227"
+    },
+    {
+      "nome": "Suplevit cabelos e unhas",
+      "nome_norm": "SUPLEVIT CABELOS E UNHAS",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004775289"
+    },
+    {
+      "nome": "Suplevit kids ABCD",
+      "nome_norm": "SUPLEVIT KIDS ABCD",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004775203"
+    },
+    {
+      "nome": "Suplevit Kids",
+      "nome_norm": "SUPLEVIT KIDS",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004755595"
+    },
+    {
+      "nome": "Ultrimax",
+      "nome_norm": "ULTRIMAX",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7898656151411"
+    },
+    {
+      "nome": "Vitafer",
+      "nome_norm": "VITAFER",
+      "marca": "EMS MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004712857"
+    }
+  ],
+  "multilab": [
+    {
+      "nome": "Desloratadina",
+      "nome_norm": "DESLORATADINA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296446235"
+    },
+    {
+      "nome": "Ampicilina",
+      "nome_norm": "AMPICILINA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004780016"
+    },
+    {
+      "nome": "Antivirax",
+      "nome_norm": "ANTIVIRAX",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004714301"
+    },
+    {
+      "nome": "Hedera Helix",
+      "nome_norm": "HEDERA HELIX",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004785127"
+    },
+    {
+      "nome": "Sulfametoxazol/ Trimetropina",
+      "nome_norm": "SULFAMETOXAZOL/ TRIMETROPINA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004813172"
+    },
+    {
+      "nome": "Diclofenaco Potássico",
+      "nome_norm": "DICLOFENACO POTASSICO",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004800400"
+    },
+    {
+      "nome": "Ibuprofeno",
+      "nome_norm": "IBUPROFENO",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896472502776"
+    },
+    {
+      "nome": "Carvedilol",
+      "nome_norm": "CARVEDILOL",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296261043"
+    },
+    {
+      "nome": "Cefadroxila Monoidratada",
+      "nome_norm": "CEFADROXILA MONOIDRATADA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004718309"
+    },
+    {
+      "nome": "Cefalexina",
+      "nome_norm": "CEFALEXINA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896472502943"
+    },
+    {
+      "nome": "Cloridrato De Ciprofloxacino",
+      "nome_norm": "CLORIDRATO DE CIPROFLOXACINO",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004777757"
+    },
+    {
+      "nome": "Tibolona",
+      "nome_norm": "TIBOLONA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296263016"
+    },
+    {
+      "nome": "Acetato De Dexametasona",
+      "nome_norm": "ACETATO DE DEXAMETASONA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004782560"
+    },
+    {
+      "nome": "Diazepam",
+      "nome_norm": "DIAZEPAM",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296411011"
+    },
+    {
+      "nome": "Bromoprida",
+      "nome_norm": "BROMOPRIDA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296421010"
+    },
+    {
+      "nome": "Paracetamol",
+      "nome_norm": "PARACETAMOL",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004778129"
+    },
+    {
+      "nome": "Dorspan",
+      "nome_norm": "DORSPAN",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004706221"
+    },
+    {
+      "nome": "Cloridrato De Hidroxizina",
+      "nome_norm": "CLORIDRATO DE HIDROXIZINA",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296277013"
+    },
+    {
+      "nome": "Emscort",
+      "nome_norm": "EMSCORT",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7896004704135"
+    },
+    {
+      "nome": "Esomeprazol Magnésio",
+      "nome_norm": "ESOMEPRAZOL MAGNESIO",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296128124"
+    },
+    {
+      "nome": "Drospirenona + Etinilestradiol",
+      "nome_norm": "DROSPIRENONA + ETINILESTRADIOL",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296353014"
+    },
+    {
+      "nome": "Itraconazol",
+      "nome_norm": "ITRACONAZOL",
+      "marca": "MULTILAB MARCAS",
+      "principio_ativo": "",
+      "ean": "7895296444187"
+    }
+  ]
+}

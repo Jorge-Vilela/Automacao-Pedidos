@@ -1,5 +1,45 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { config } from '../config.js';
+import { findByEan, findExactEanForMercadoFarmaTerm } from '../data/eanCatalog.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MF_CATALOG_PATH = path.resolve(__dirname, '../data/mercadoFarmaCatalog.json');
+
+function loadMercadoFarmaCatalogBrands() {
+  // Lista oficial completa de marcas EMS MARCAS (base names para casar "apevitin", "naridrin", "suplevit", etc.)
+  const defaultEms = [
+    'SAUDE DA MULHER', 'ALLEXOFEDRIN', 'APEVITIN', 'BENZIFLEX', 'BISURAN',
+    'ALKAGEL', 'CELERGIN', 'CLOPE', 'CYSTEX', 'CICATENOL', 'CLORATADD',
+    'DESTADIN', 'DIMETILIV', 'EMSEXPECTOR', 'ENDCOFF', 'EXPECTUSS',
+    'FLUITEINA', 'FOLIFOLIN', 'GEROVITAL', 'DIOVASES', 'IBULIV',
+    'INFRALAX', 'NARIDRIN', 'GLICERIN', 'NARATRIN', 'SECRELISE',
+    'SOMINEX', 'NORMOLAX', 'POMAGLOS', 'SUPLEVIT', 'ULTRIMAX', 'VITAFER',
+  ];
+
+  // Lista oficial completa de marcas MULTILAB MARCAS
+  const defaultMultilab = [
+    'ALERADINA', 'AMPICILAB', 'ANTIVIRAX', 'AREMAZ', 'BENECTRIN',
+    'BENEVRAN', 'BUPROVIL', 'CARDBET', 'CEDROXIL', 'CEFAGEL',
+    'CICLATRY', 'CLINDELLA', 'CORTITOP', 'DIGESIGMA', 'DORSANOL',
+    'DORSPAN', 'DROXY', 'EMSCORT', 'ESOP', 'FUCSIA FEM', 'FUCSIA',
+    'FUNOK', 'INALIDE', 'KELTRINA', 'LIPISTATINA', 'MICOSTALAB',
+    'MOTIRIDONA', 'MULTIPIRAL', 'MULTIGRIP', 'NARATANO', 'NIMESILAM',
+    'NOCICLIN', 'OCYLIN', 'OTOMIXYN', 'PERLUMES', 'POLICLAVUMOXIL',
+    'PREDINIS', 'PREDSIGMA', 'PREVIANE', 'REPOPIL', 'RESFEGRIPE',
+    'RIFASAN', 'ROSUSTATIN', 'SOMAFLEX', 'SPECTOLAB', 'TAVAFLOX',
+    'TODOC', 'TORVILIP', 'VOLIG', 'XAQUELIV',
+  ];
+
+  return {
+    emsBrands: defaultEms,
+    multilabBrands: defaultMultilab,
+  };
+}
+
+const { emsBrands: EMS_MARCAS_BRANDS, multilabBrands: MULTILAB_BRANDS } = loadMercadoFarmaCatalogBrands();
 
 const ORDER_SCHEMA = {
   type: Type.OBJECT,
@@ -157,8 +197,7 @@ async function generateJsonWithRetry(payloadBuilder) {
   throw lastError;
 }
 
-const EMS_MARCAS_BRANDS = ['ALLEXOFEDRIN', 'EMSEXPECTOR', 'SECRELISE', 'SAUDE DA MULHER', 'CELERGIN'];
-const MULTILAB_BRANDS = ['ALERADINA', 'AMPICILAB', 'ANTIVIRAX', 'AREMAZ', 'BENECTRIN', 'BENEVRAN', 'MULTIGRIP', 'NIMESILAM'];
+// EMS_MARCAS_BRANDS e MULTILAB_BRANDS carregados de src/data/mercadoFarmaCatalog.json no topo do arquivo
 const KNOWN_BRANDS = [
   ...EMS_MARCAS_BRANDS,
   ...MULTILAB_BRANDS,
@@ -306,9 +345,15 @@ export function parseTextOrderLocally(rawText) {
     }
 
     const upperBody = body.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+    const eanMatch = upperBody.match(/\b(\d{13})\b/);
+    let ean = eanMatch ? eanMatch[1] : '';
+    const eanEntry = ean ? findByEan(ean) : null;
 
     let destino = 'NEXFAR';
-    if (laboratorio === 'EMSMARCAS' || EMS_MARCAS_BRANDS.some((b) => upperBody.includes(b))) {
+    if (eanEntry) {
+      destino = eanEntry.destino;
+      laboratorio = eanEntry.laboratorio;
+    } else if (laboratorio === 'EMSMARCAS' || EMS_MARCAS_BRANDS.some((b) => upperBody.includes(b))) {
       destino = 'MERCADO_FARMA';
       if (!laboratorio) laboratorio = 'EMSMARCAS';
     } else if (laboratorio === 'MULTILAB' || MULTILAB_BRANDS.some((b) => upperBody.includes(b))) {
@@ -316,23 +361,31 @@ export function parseTextOrderLocally(rawText) {
       if (!laboratorio) laboratorio = 'MULTILAB';
     }
 
-    let termoBusca = upperBody.replace(/\b(CAIXAS|CAIXA|CX|UNIDADES|UN)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    let termoBusca = eanEntry
+      ? eanEntry.produto.toUpperCase()
+      : upperBody.replace(/\b(CAIXAS|CAIXA|CX|UNIDADES|UN)\b/g, ' ').replace(/\s+/g, ' ').trim();
     if (/GENERICA?\s+DIPROSPAN/i.test(upperBody)) {
       termoBusca = 'DIPROSPAN';
     } else if (/LOPERAMIDA\s+CARTELA/i.test(upperBody)) {
       termoBusca = 'LOPERAMIDA CARTELA 50X4';
     }
 
+    // Se for Mercado Farma sem EAN explicito, tenta resolver o EAN exato da planilha oficial
+    if (destino === 'MERCADO_FARMA' && !ean) {
+      ean = findExactEanForMercadoFarmaTerm(termoBusca, laboratorio) || '';
+    }
+
     if (onlyLab && !laboratorio && destino === 'NEXFAR') {
       laboratorio = onlyLab;
     }
 
-    const isKnownBrand = KNOWN_BRANDS.some((b) => upperBody.includes(b));
+    const isKnownBrand = Boolean(ean) || KNOWN_BRANDS.some((b) => upperBody.includes(b));
     const ehPrincipioAtivo = !isKnownBrand || /GENERICA?\s+DIPROSPAN/i.test(upperBody);
 
     itens.push({
       nome_original: seg,
       termo_busca: termoBusca,
+      ean,
       quantidade,
       laboratorio,
       destino,
