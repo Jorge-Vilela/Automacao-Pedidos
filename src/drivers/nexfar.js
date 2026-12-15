@@ -1,0 +1,1477 @@
+import { config } from '../config.js';
+import { getOrOpenPage } from './browser.js';
+
+function stripAccents(str) {
+  return (str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeText(str) {
+  return stripAccents(str)
+    .toUpperCase()
+    // Separa numero de unidade (ex: "100MG" -> "100 MG", "500ML" -> "500 ML")
+    .replace(/(\d)([A-Z])/g, '$1 $2')
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseBrlNumber(raw) {
+  if (!raw) return Number.POSITIVE_INFINITY;
+  const val = Number.parseFloat(raw.replace(/\./g, '').replace(',', '.'));
+  return Number.isFinite(val) && val > 0 ? val : Number.POSITIVE_INFINITY;
+}
+
+function parseBrlPrice(text) {
+  if (!text) return Number.POSITIVE_INFINITY;
+  const finalMatches = [...text.matchAll(/Final:\s*R\$\s*([\d.]+,\d{2})/gi)];
+  const candidates = finalMatches.length > 0
+    ? finalMatches.map((m) => m[1])
+    : [...text.matchAll(/R\$\s*([\d.]+,\d{2})/gi)].map((m) => m[1]);
+
+  const values = candidates.map(parseBrlNumber).filter(Number.isFinite);
+  return values.length > 0 ? Math.min(...values) : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Extrai preco normal e eventual "Melhor condicao (R$ X a partir de N un)" do texto do card.
+ */
+function parseCardPricing(fullText) {
+  const text = fullText || '';
+
+  // Remove o bloco "Melhor condicao ... a partir de N un" para ler o preco normal unitario
+  const bestCondRegex = /Melhor condi[cç][aã]o[\s\S]{0,140}?R\$\s*([\d.]+,\d{2})[\s\S]{0,60}?a partir de\s*(\d+)\s*un/i;
+  const bestMatch = text.match(bestCondRegex);
+
+  let bestCondPrice = Number.POSITIVE_INFINITY;
+  let bestCondMinQty = 0;
+  if (bestMatch) {
+    bestCondPrice = parseBrlNumber(bestMatch[1]);
+    bestCondMinQty = Number.parseInt(bestMatch[2], 10) || 0;
+    // Verifica se ha "Final: R$ X,XX" logo dentro do bloco da melhor condicao
+    const afterBest = text.slice(bestMatch.index, bestMatch.index + 220);
+    const bestFinal = afterBest.match(/Final:\s*R\$\s*([\d.]+,\d{2})/i);
+    if (bestFinal) {
+      bestCondPrice = parseBrlNumber(bestFinal[1]);
+    }
+  }
+
+  const textWithoutBest = bestMatch
+    ? text.slice(0, bestMatch.index) + text.slice(bestMatch.index + bestMatch[0].length + 40)
+    : text;
+
+  // Preco normal: primeiro "Final: R$ X,XX" antes da tabela/melhor condicao, ou primeiro "R$ X,XX"
+  const normalFinal = textWithoutBest.match(/Final:\s*R\$\s*([\d.]+,\d{2})/i);
+  const normalRaw = normalFinal || textWithoutBest.match(/R\$\s*([\d.]+,\d{2})/i);
+  const normalPrice = normalRaw ? parseBrlNumber(normalRaw[1]) : parseBrlPrice(text);
+
+  return {
+    normalPrice,
+    bestCondPrice,
+    bestCondMinQty,
+    effectivePrice: Math.min(normalPrice, bestCondPrice),
+  };
+}
+
+function buildSearchParam(textSearch, isProduct = false, overrides = {}) {
+  const payload = isProduct
+    ? {
+        textSearch,
+        page: 1,
+        pageSize: 36,
+        advancedTextSearch: true,
+        sort: overrides.sort || { reverse: true, property: 'topProducts' },
+        activeFilterList: overrides.activeFilterList || {},
+        autoCompleteObject: { property: null, value: null, value2: null },
+      }
+    : {
+        textSearch,
+        page: 1,
+        pageSize: 36,
+        advancedTextSearch: true,
+        sort: { property: 'name', direction: 'ASC', reverse: false },
+        activeFilterList: {},
+        autoCompleteObject: { property: null, value: null, value2: null },
+      };
+
+  const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+  return encodeURIComponent(b64);
+}
+
+function getBaseOrigin() {
+  const url = new URL(config.nexfarUrl);
+  return url.origin;
+}
+
+/**
+ * Se o Nexfar redirecionar para a tela de login (ex: sessao expirada na nuvem),
+ * faz login automaticamente usando NEXFAR_EMAIL e NEXFAR_PASSWORD do .env.
+ */
+async function ensureNexfarLoggedIn(page) {
+  const isLoginUrl = /login|auth/i.test(page.url());
+  const passwordInput = page.locator('input[type="password"]').first();
+  const hasPasswordField = await passwordInput.isVisible({ timeout: 1500 }).catch(() => false);
+
+  if (!isLoginUrl && !hasPasswordField) {
+    return;
+  }
+
+  if (!config.nexfarEmail || !config.nexfarPassword) {
+    throw new Error(
+      'Sessao expirada no Nexfar. Faca login no Chrome aberto (ou configure NEXFAR_EMAIL e NEXFAR_PASSWORD no .env para login automatico).'
+    );
+  }
+
+  const emailInput = page
+    .locator('input[type="email"], input[name*="email" i], input[name*="user" i], input[name*="login" i], input[type="text"]')
+    .first();
+
+  await emailInput.waitFor({ state: 'visible', timeout: 8000 });
+  await emailInput.fill(config.nexfarEmail);
+  await passwordInput.fill(config.nexfarPassword);
+
+  const submitBtn = page
+    .locator('button[type="submit"], button:has-text("ENTRAR"), button:has-text("ACESSAR"), button:has-text("LOGIN")')
+    .first();
+
+  if (await submitBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await submitBtn.click();
+  } else {
+    await passwordInput.press('Enter');
+  }
+
+  await page.waitForURL(/#\/seller\//, { timeout: 20000 });
+  await page.waitForTimeout(1500);
+}
+
+function buildClientSearchQueries(razaoClean, cnpjRaw, cnpjDigits) {
+  if (cnpjDigits.length === 14) {
+    return [cnpjDigits];
+  }
+
+  if (!razaoClean) {
+    return cnpjRaw ? [cnpjRaw] : [];
+  }
+
+  if (normalizeText(razaoClean) === 'JIE' || normalizeText(razaoClean) === 'J I E') {
+    return ['J I E'];
+  }
+
+  const words = stripAccents(razaoClean)
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !/^(DE|DA|DO|DOS|DAS|E|LTDA|ME|EPP|EIRELI|S\/A|SA)$/i.test(w));
+
+  const queries = [];
+  const genericFirst = /^(FARMACIA|DROGARIA|COMERCIO|DISTRIBUIDORA|REDE)$/i;
+
+  if (words.length >= 1) {
+    if (genericFirst.test(words[0]) && words.length >= 2) {
+      // Ex: "Farmacia Simoes Ltda" -> pesquisa "Simoes" ou "Farmacia Simoes"
+      queries.push(words[1]);
+      queries.push(`${words[0]} ${words[1]}`);
+    } else {
+      // Ex: "ERICO LUCENA DE ARAUJO" -> 1º tenta "ERICO", variacao PH->F ("RAPHAEL"->"RAFAEL"), 2º "LUCENA"
+      queries.push(words[0]);
+      if (/PH/i.test(words[0])) {
+        queries.push(words[0].replace(/PH/gi, 'F'));
+      }
+      if (words.length >= 2) {
+        queries.push(words[1]);
+        queries.push(`${words[0]} ${words[1]}`);
+      }
+    }
+  }
+
+  queries.push(razaoClean);
+  if (cnpjRaw) {
+    queries.push(cnpjRaw);
+  }
+  return [...new Set(queries.filter(Boolean))];
+}
+
+/**
+ * Seleciona o cliente no Nexfar, clica em "INICIAR PEDIDO" e trata o modal de notificacoes.
+ */
+async function selectClientAndStartOrder(page, order) {
+  const cnpjRaw = (order.cnpj || '').trim();
+  const cnpjDigits = cnpjRaw.replace(/\D/g, '');
+  let razaoClean = stripAccents(order.razao_social || '');
+
+  if (normalizeText(razaoClean) === 'JIE') {
+    razaoClean = 'J I E';
+  }
+
+  const queries = buildClientSearchQueries(razaoClean, cnpjRaw, cnpjDigits);
+  if (queries.length === 0) {
+    throw new Error('Razao social ou CNPJ nao informados. Use /editar para informar o cliente.');
+  }
+
+  const origin = getBaseOrigin();
+  const targetNorm = normalizeText(razaoClean || cnpjRaw);
+  const targetWords = targetNorm
+    .split(' ')
+    .filter((w) => w.length >= 2 && !/^(DE|DA|DO|DOS|DAS|LTDA|ME|EPP)$/i.test(w));
+
+  let chosenIndex = -1;
+  let lastError = '';
+
+  for (const query of queries) {
+    const clientUrl = `${origin}/#/seller/client-selector?search=${buildSearchParam(query, false)}`;
+    await page.goto(clientUrl, { waitUntil: 'domcontentloaded' });
+
+    if (page.url().includes('login')) {
+      await ensureNexfarLoggedIn(page);
+      await page.goto(clientUrl, { waitUntil: 'domcontentloaded' });
+    }
+
+    const startButtons = page.locator('button:has-text("INICIAR PEDIDO")');
+    await startButtons.first().waitFor({ state: 'visible', timeout: 7000 }).catch(() => {});
+    await page.waitForTimeout(800);
+
+    const count = await startButtons.count();
+    if (count === 0) {
+      lastError = `Nenhum cliente encontrado para "${query}".`;
+      continue;
+    }
+
+    const cards = await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll('button')).filter((b) =>
+        (b.innerText || '').toUpperCase().includes('INICIAR PEDIDO')
+      );
+      return btns.map((btn, idx) => {
+        const box = btn.closest('.MuiCard-root, .MuiPaper-root') || btn.parentElement;
+        return { idx, text: (box?.innerText || '').slice(0, 700) };
+      });
+    });
+
+    // 1. Se houver final de CNPJ (ex: "0003-51", "0001-78", "0001", "0002"), filtra por ele
+    let filteredCards = cards;
+    if (cnpjRaw) {
+      const suffixMatch = cards.filter((c) => {
+        const textUpper = c.text.toUpperCase();
+        const textDigits = c.text.replace(/\D/g, '');
+        return (
+          textUpper.includes(cnpjRaw.toUpperCase()) ||
+          textUpper.includes(`/${cnpjRaw.toUpperCase()}`) ||
+          (cnpjDigits.length >= 4 && textDigits.includes(cnpjDigits))
+        );
+      });
+      if (suffixMatch.length === 1) {
+        chosenIndex = suffixMatch[0].idx;
+        break;
+      }
+      if (suffixMatch.length > 1) {
+        filteredCards = suffixMatch;
+      } else if (queries.length > 1) {
+        // Nao bateu o final do CNPJ nessa busca — tenta a proxima query (ex: segundo nome)
+        lastError = `Nao encontrei o final de CNPJ "${cnpjRaw}" na busca por "${query}".`;
+        continue;
+      }
+    }
+
+    if (filteredCards.length === 1) {
+      chosenIndex = filteredCards[0].idx;
+      break;
+    }
+
+    // 2. Desempata pelas palavras da razao social
+    let bestScore = -1;
+    let bestIdx = -1;
+    let tied = false;
+    for (const card of filteredCards) {
+      const cardNorm = normalizeText(card.text);
+      const score = targetWords.filter((w) => cardNorm.includes(w)).length;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = card.idx;
+        tied = false;
+      } else if (score === bestScore) {
+        tied = true;
+      }
+    }
+
+    if (bestScore > 0 && !tied) {
+      chosenIndex = bestIdx;
+      break;
+    }
+
+    const names = filteredCards
+      .slice(0, 4)
+      .map((c) => c.text.split('\n')[0]?.trim())
+      .filter(Boolean)
+      .join(', ');
+    lastError = `Encontrei ${filteredCards.length} clientes parecidos para "${query}" (${names}).`;
+  }
+
+  if (chosenIndex < 0) {
+    throw new Error(
+      `${lastError || `Nenhum cliente encontrado para "${razaoClean || cnpjRaw}".`} ` +
+      `Use /editar para informar a Razao Social ou o final do CNPJ.`
+    );
+  }
+
+  const startButtons = page.locator('button:has-text("INICIAR PEDIDO")');
+  await startButtons.nth(chosenIndex).click();
+
+  // Trata o modal de Notificacoes (ex: "Atenção! Cliente possui títulos vencidos e a vencer.")
+  let clientNotice = '';
+  const okButton = page.locator('button:has-text("OK, ESTOU CIENTE")');
+  try {
+    await Promise.race([
+      page.waitForURL(/#\/seller\/product/, { timeout: 10000 }),
+      okButton.waitFor({ state: 'visible', timeout: 10000 }),
+    ]);
+
+    if (await okButton.isVisible()) {
+      clientNotice = await page.evaluate(() => {
+        const dialog = document.querySelector('[role="dialog"], .MuiDialog-paper');
+        return dialog ? (dialog.innerText || '').replace(/Notificações|OK, ESTOU CIENTE/gi, '').trim().replace(/\s+/g, ' ') : '';
+      });
+      await okButton.click();
+    }
+  } catch {
+    // Segue para aguardar a tela de produtos
+  }
+
+  await page.waitForURL(/#\/seller\/product/, { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  return clientNotice;
+}
+
+/**
+ * Ativa "ESTOQUE DISPONIVEL" e ordenacao "Melhor Condicao" na tela de produtos
+ * e retorna o estado de filtro/ordenacao gerado na URL para reutilizar em cada busca.
+ */
+async function applyCatalogFilters(page) {
+  // 1. Marca o filtro "ESTOQUE DISPONIVEL" na lateral direita
+  try {
+    const stockFilter = page.locator('label:has-text("ESTOQUE DISPONÍVEL"), label:has-text("ESTOQUE DISPONIVEL")').first();
+    if (await stockFilter.isVisible({ timeout: 3000 })) {
+      const checkbox = stockFilter.locator('input[type="checkbox"]').first();
+      const isChecked = (await checkbox.count()) > 0 ? await checkbox.isChecked() : false;
+      if (!isChecked) {
+        await stockFilter.click();
+        await page.waitForTimeout(800);
+      }
+    }
+  } catch {
+    // Continua mesmo se o filtro ja estiver ativo ou oculto
+  }
+
+  // 2. Seleciona "Melhor Condicao" no dropdown "Ordenar por"
+  try {
+    const sortSelect = page.locator('.search-option-sort [role="combobox"], .search-option-sort [role="button"], .search-option-sort .MuiSelect-select').first();
+    if (await sortSelect.isVisible({ timeout: 3000 })) {
+      const currentText = (await sortSelect.innerText()).trim();
+      if (!/Melhor Condi/i.test(currentText)) {
+        await sortSelect.click();
+        const bestCondOption = page.locator('li[role="option"]:has-text("Melhor Condição"), li[role="option"]:has-text("Melhor Condicao")').first();
+        await bestCondOption.waitFor({ state: 'visible', timeout: 3000 });
+        await bestCondOption.click();
+        await page.waitForTimeout(1000);
+      }
+    }
+  } catch {
+    // Continua mesmo se o dropdown nao abrir
+  }
+
+  // 2b. Seleciona "36" no dropdown "Exibicao"
+  try {
+    const sizeSelect = page.locator('.search-option-item:has-text("Exibição") [role="combobox"], .search-option-item:has-text("Exibição") .MuiSelect-select').first();
+    if (await sizeSelect.isVisible({ timeout: 3000 })) {
+      const currentSize = (await sizeSelect.innerText()).trim();
+      if (currentSize !== '36') {
+        await sizeSelect.click();
+        const opt36 = page.locator('li[role="option"]:has-text("36")').first();
+        await opt36.waitFor({ state: 'visible', timeout: 3000 });
+        await opt36.click();
+        await page.waitForTimeout(800);
+      }
+    }
+  } catch {
+    // Continua (pageSize: 36 tambem e enviado direto na URL de busca)
+  }
+
+  // 3. Le o `sort` e `activeFilterList` reais que o Nexfar gravou na URL
+  const state = await page.evaluate(() => {
+    const params = new URLSearchParams(location.hash.split('?')[1] || '');
+    const raw = params.get('search');
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(atob(decodeURIComponent(raw)));
+      return {
+        sort: parsed.sort,
+        activeFilterList: parsed.activeFilterList,
+      };
+    } catch {
+      return {};
+    }
+  });
+
+  return state;
+}
+
+/**
+ * Extrai a lista de termos de pesquisa a tentar no Nexfar.
+ * - Medicamento simples: pesquisa somente o primeiro nome (ex: "NIMESULIDA").
+ * - Associacao (contem "+"): tenta primeiro os nomes da associacao sem dosagem
+ *   (ex: "AMOXICILINA CLAVULANATO") e, como fallback, o segundo principio ativo ("CLAVULANATO").
+ */
+function buildSearchQueries(termoBusca) {
+  const raw = (termoBusca || '').trim();
+  const norm = normalizeText(raw);
+
+  // Apelidos especiais que no Nexfar so aparecem pelo nome de referencia
+  if (norm.includes('DIPROSPAN') || (norm.includes('BETAMETASONA') && norm.includes('DIPROPIONATO'))) {
+    return ['DIPROSPAN'];
+  }
+
+  const hasCombo = raw.includes('+');
+
+  if (hasCombo) {
+    const parts = raw
+      .split('+')
+      .map((p) => normalizeText(p).split(' ').find((w) => /^[A-Z]{3,}$/.test(w)) || '')
+      .filter(Boolean);
+    const queries = [];
+    if (parts.length >= 2) {
+      queries.push(`${parts[0]} ${parts[1]}`);
+      queries.push(parts[1]);
+      queries.push(parts[0]);
+    } else if (parts.length === 1) {
+      queries.push(parts[0]);
+    }
+    return [...new Set(queries)];
+  }
+
+  const firstWord = norm.split(' ').find((w) => /^[A-Z]{2,}$/.test(w)) || raw.split(/\s+/)[0] || raw;
+  return [firstWord];
+}
+
+/**
+ * Extrai dosagens obrigatorias (ex: 875, 500, 100), palavras de associacao (ex: CLAVULANATO)
+ * e forma farmaceutica / variante (CP, GTS, XRP/LIQUIDO, NOITE/DIA, ADULTO/INFANTIL).
+ */
+function extractStrictConstraints(termoBusca) {
+  const norm = normalizeText(termoBusca);
+
+  // Dosagens seguidas de unidade (MG, ML, MCG, G, UI)
+  const dosageMatches = [...norm.matchAll(/\b(\d+)\s*(MG|ML|MCG|G|UI)\b/g)].map((m) => m[1]);
+
+  const isDiprospan = norm.includes('DIPROSPAN') || (norm.includes('BETAMETASONA') && norm.includes('DIPROPIONATO'));
+
+  // Se for associacao com "+", exige presenca do prefixo (4+ letras) de cada principio ativo
+  const comboPrefixes = !isDiprospan && termoBusca.includes('+')
+    ? termoBusca
+        .split('+')
+        .map((p) => normalizeText(p).split(' ').find((w) => /^[A-Z]{4,}$/.test(w)) || '')
+        .filter(Boolean)
+        .map((w) => w.slice(0, 5))
+    : [];
+
+  // Forma farmaceutica
+  let form = null;
+  if (/\b(GTS|GOTA|GOTAS)\b/.test(norm)) form = 'GOTAS';
+  else if (/\b(XRP|XPE|XAROPE|LIQUIDO|LIQ|SOLUCAO|SOL|SUSPENSAO|SUSP)\b/.test(norm)) form = 'XAROPE';
+  else if (/\b(SACHE|SACHES|PO)\b/.test(norm)) form = 'SACHE';
+  else if (/\b(CREME|POMADA|POM|GEL)\b/.test(norm)) form = 'TOPICO';
+  else if (/\b(CP|COMP|COMPRIMIDO|COMPRIMIDOS|CPRS|CAP|CAPS|CAPSULA|CAPSULAS)\b/.test(norm)) form = 'COMPRIMIDO';
+
+  // Variantes especificas (NOITE vs DIA, ADULTO vs INFANTIL, CARTELA/HOSPITALAR 25X4)
+  const wantNoite = /\bNOITE\b/.test(norm);
+  const wantDia = /\bDIA\b/.test(norm);
+  const wantAdulto = /\b(ADULTO|ADT)\b/.test(norm);
+  const wantInfantil = /\b(INFANTIL|INF|PEDIATRICO|PED)\b/.test(norm);
+  const wantHospitalar25x4 =
+    /\b(CARTELA|HOSPITALAR|HOSP)\b/.test(norm) || /\b(50|25)\s*X\s*4\b/.test(norm) || /\bC\s*200\b/.test(norm);
+  const isNeolefrinNoite = norm.includes('NEOLEFRIN') && wantNoite;
+
+  return {
+    dosages: [...new Set(dosageMatches)],
+    comboPrefixes: [...new Set(comboPrefixes)],
+    isCombo: !isDiprospan && termoBusca.includes('+'),
+    form: isNeolefrinNoite ? 'COMPRIMIDO' : form,
+    wantNoite,
+    wantDia,
+    wantAdulto,
+    wantInfantil,
+    wantHospitalar25x4,
+    isNeolefrinNoite,
+  };
+}
+
+function matchesFormConstraint(titleNorm, form) {
+  if (!form) return true;
+  if (form === 'COMPRIMIDO') {
+    return /\b(CPRS|CPR|COMP|CAP|CAPS|DRG|DRAGEA)\b/.test(titleNorm) &&
+      !/\b(GTS|GOTA|GOTAS|XRP|XPE|XAROPE|SOL|SUSP|CREME|POMADA|SACHE)\b/.test(titleNorm);
+  }
+  if (form === 'GOTAS') {
+    return /\b(GTS|GOTA|GOTAS)\b/.test(titleNorm);
+  }
+  if (form === 'XAROPE') {
+    return /\b(XRP|XPE|XAROPE|SOL|SUSP|ML|LIQ)\b/.test(titleNorm) &&
+      !/\b(CPRS|CPR|COMP|CAP|CAPS|GTS|GOTA|GOTAS)\b/.test(titleNorm);
+  }
+  if (form === 'SACHE') {
+    return /\b(SACHE|SACHES|PO)\b/.test(titleNorm);
+  }
+  if (form === 'TOPICO') {
+    return /\b(CREME|CR|POMADA|POM|GEL)\b/.test(titleNorm);
+  }
+  return true;
+}
+
+async function fetchProductCards(page, searchQuery, filterState) {
+  const origin = getBaseOrigin();
+  const productUrl = `${origin}/#/seller/product?search=${buildSearchParam(searchQuery, true, filterState)}`;
+  await page.goto(productUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(2200);
+
+  return page.evaluate(() => {
+    const els = Array.from(document.querySelectorAll('.MuiCardContent-root'));
+    return els
+      .map((el, idx) => {
+        const inp = el.querySelector('input[type="number"]');
+        if (!inp || inp.disabled) return null;
+        const lines = (el.innerText || '')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean);
+
+        let lastFinalIdx = -1;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (/^Final:/i.test(lines[i])) {
+            lastFinalIdx = i;
+            break;
+          }
+        }
+        const footerTags = lastFinalIdx >= 0 ? lines.slice(lastFinalIdx + 1) : lines.slice(-3);
+        const category = footerTags[0] || '';
+        const lab = footerTags[1] || '';
+
+        const hasBluePromo = Boolean(el.querySelector('.promotion-badge.combo'));
+
+        return {
+          idx,
+          title: lines[1] || lines[0] || '',
+          category,
+          lab,
+          footerTags,
+          hasBluePromo,
+          fullText: (el.innerText || '').slice(0, 650),
+        };
+      })
+      .filter(Boolean);
+  });
+}
+
+/**
+ * Inspeciona a promocao azul ("Promocoes" / Rebaixa) de um card.
+ * - Se o preco na promocao for mais caro que o normal, fecha e retorna null.
+ * - Se for mais barato, entra em SELECIONAR PRODUTOS -> marca ESTOQUE DISPONIVEL + Pesquisa Avancada ->
+ *   pesquisa o produto -> le preco exato e Qtd Minima.
+ * - Se `addIfMeetsMin` for true e `qty >= minQty`, ja lanca dentro da promocao.
+ */
+async function inspectOrBuyInBluePromo(page, cardLocator, chosen, qty, { addIfMeetsMin = true, forceQty = null } = {}) {
+  const promoBadge = cardLocator.locator('.promotion-badge.combo').first();
+  if (!(await promoBadge.isVisible({ timeout: 1500 }).catch(() => false))) {
+    return null;
+  }
+
+  await promoBadge.click();
+  const modal = page.locator('[role="dialog"]').first();
+  if (!(await modal.isVisible({ timeout: 4000 }).catch(() => false))) {
+    return null;
+  }
+  await page.waitForTimeout(800);
+
+  // Le linhas da tabela "Promocoes disponiveis"
+  const promoInfo = await modal.evaluate((el) => {
+    const text = el.innerText || '';
+    const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
+    const nameMatch = text.match(/([A-Z]\s*-\s*[^\n]+)/);
+    return {
+      name: nameMatch ? nameMatch[1].trim() : 'Promocao Rebaixa',
+      tablePriceRaw: priceMatch ? priceMatch[1] : '',
+    };
+  });
+
+  const tablePrice = parseBrlNumber(promoInfo.tablePriceRaw);
+
+  // Se o preco da promocao ja for mais caro que o normal (e nao estamos forcando compra), fecha e usa fora
+  if (!forceQty && Number.isFinite(tablePrice) && Number.isFinite(chosen.normalPrice) && tablePrice >= chosen.normalPrice) {
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(400);
+    return null;
+  }
+
+  // Clica em "+ SELECIONAR PRODUTOS"
+  const selectBtn = modal.locator('button:has-text("SELECIONAR PRODUTOS")').first();
+  if (!(await selectBtn.isVisible({ timeout: 3000 }).catch(() => false))) {
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(400);
+    return null;
+  }
+
+  await selectBtn.click();
+  await page.waitForTimeout(1800);
+
+  // Dentro da tela "MIX DE PRODUTOS": marca ESTOQUE DISPONIVEL e Pesquisa Avancada
+  try {
+    const stockOpt = page.locator('label:has-text("ESTOQUE DISPONÍVEL"), label:has-text("ESTOQUE DISPONIVEL")').last();
+    if (await stockOpt.isVisible({ timeout: 2500 }).catch(() => false)) {
+      await stockOpt.click();
+      await page.waitForTimeout(600);
+    }
+  } catch {}
+
+  try {
+    const advLabel = page.locator('label:has-text("Pesquisa Avançada"), label:has-text("Pesquisa Avancada")').last();
+    if (await advLabel.isVisible({ timeout: 2500 }).catch(() => false)) {
+      const cb = advLabel.locator('input[type="checkbox"]').first();
+      const checked = (await cb.count()) > 0 ? await cb.isChecked() : false;
+      if (!checked) {
+        await advLabel.click();
+        await page.waitForTimeout(500);
+      }
+    }
+  } catch {}
+
+  // Pesquisa pelo primeiro nome do produto dentro do MIX DE PRODUTOS
+  const firstWord = normalizeText(chosen.title).split(' ')[0] || '';
+  const searchInp = page.locator('input[placeholder="Pesquisar"]').last();
+  if (await searchInp.isVisible({ timeout: 3000 }).catch(() => false)) {
+    await searchInp.click();
+    await searchInp.fill(firstWord);
+    await searchInp.press('Enter');
+    const searchBtn = page.locator('button:has-text("PESQUISAR")').last();
+    if (await searchBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await searchBtn.click();
+    }
+    await page.waitForTimeout(1800);
+  }
+
+  // Encontra o card correspondente DENTRO do modal MIX DE PRODUTOS (nunca na pagina de fundo)
+  const targetTokens = normalizeText(chosen.title).split(' ').filter((t) => t.length >= 2).slice(0, 5);
+  const promoCard = await page.evaluate((tokens) => {
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+    const mixRoot = dialogs[dialogs.length - 1] || document;
+    const inputs = Array.from(mixRoot.querySelectorAll('input[type="number"]'));
+
+    let best = null;
+    for (let i = 0; i < inputs.length; i++) {
+      const inp = inputs[i];
+      if (inp.disabled) continue;
+      const card = inp.closest('.MuiCard-root, .MuiPaper-root, .MuiCardContent-root') || inp.parentElement?.parentElement;
+      if (!card) continue;
+      const text = card.innerText || '';
+      const upper = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+      const hits = tokens.filter((t) => upper.includes(t)).length;
+      if (!best || hits > best.hits) {
+        const minMatch = text.match(/Qtd\s*M[ií]nima\s*(\d+)\s*un/i);
+        const finalMatch = text.match(/Final:\s*R\$\s*([\d.]+,\d{2})/i);
+        const priceMatch = finalMatch || text.match(/R\$\s*([\d.]+,\d{2})/i);
+        best = {
+          inpIdx: i,
+          hits,
+          minQty: minMatch ? Number.parseInt(minMatch[1], 10) : 1,
+          priceRaw: priceMatch ? priceMatch[1] : '',
+        };
+      }
+    }
+    return best;
+  }, targetTokens);
+
+  // Fecha o modal clicando exatamente no "X" do canto superior direito da barra verde
+  const closeMix = async () => {
+    const clickedTopRightX = await page.evaluate(() => {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+      const mixRoot = dialogs[dialogs.length - 1] || document;
+      const btns = Array.from(mixRoot.querySelectorAll('button, [role="button"], svg'));
+      const topRight = btns
+        .map((el) => ({ el, r: el.getBoundingClientRect() }))
+        .filter(({ r }) => r.width > 0 && r.height > 0 && r.top >= 0 && r.top < 90 && r.right > window.innerWidth - 120)
+        .sort((a, b) => b.r.right - a.r.right)[0];
+
+      if (topRight) {
+        const target = topRight.el.closest('button, [role="button"]') || topRight.el;
+        target.click();
+        return true;
+      }
+      return false;
+    });
+
+    if (!clickedTopRightX) {
+      await page.keyboard.press('Escape');
+    }
+    await page.waitForTimeout(900);
+  };
+
+  if (!promoCard || promoCard.hits < 2) {
+    await closeMix();
+    return null;
+  }
+
+  const promoPrice = parseBrlNumber(promoCard.priceRaw) || tablePrice;
+  const minQty = promoCard.minQty || 1;
+
+  // Se o preco dentro do MIX for mais caro que o normal, fecha clicando no X e usa fora
+  if (!forceQty && Number.isFinite(promoPrice) && Number.isFinite(chosen.normalPrice) && promoPrice >= chosen.normalPrice) {
+    await closeMix();
+    return null;
+  }
+
+  const finalQty = forceQty || qty;
+
+  // Se atingiu a quantidade minima (ou usuario autorizou aumentar), lanca direto aqui!
+  if ((addIfMeetsMin && finalQty >= minQty) || forceQty) {
+    const mixDialog = page.locator('[role="dialog"], .MuiDialog-paper').last();
+    const qtyInp = mixDialog.locator('input[type="number"]').nth(promoCard.inpIdx);
+    await qtyInp.scrollIntoViewIfNeeded();
+    await qtyInp.click();
+    await qtyInp.fill(String(finalQty));
+    await qtyInp.press('Enter');
+    await qtyInp.blur();
+    await page.waitForTimeout(1000);
+
+    // Tenta clicar em salvar/adicionar da promocao se existir botao no rodape
+    const confirmPromoBtn = mixDialog.locator('button:has-text("ADICIONAR"), button:has-text("SALVAR"), button:has-text("CONFIRMAR")').last();
+    if (await confirmPromoBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await confirmPromoBtn.click().catch(() => {});
+      await page.waitForTimeout(1000);
+    }
+    await closeMix();
+
+    return {
+      addedInPromo: true,
+      name: promoInfo.name,
+      price: promoPrice,
+      minQty,
+      qtyUsed: finalQty,
+    };
+  }
+
+  // Quantidade pedida e menor que a Qtd Minima da promocao -> fecha no X e retorna para perguntar no Telegram
+  await closeMix();
+  return {
+    addedInPromo: false,
+    name: promoInfo.name,
+    price: promoPrice,
+    minQty,
+  };
+}
+
+/**
+ * Pesquisa um item no catalogo do Nexfar, mantem ESTOQUE DISPONIVEL + MELHOR CONDICAO,
+ * respeita associacao/dosagem/generico, verifica promocao azul (Rebaixa) e quantidade minima.
+ */
+async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt = false, forceQuantity = null } = {}) {
+  const targetQty = forceQuantity || item.quantidade;
+  if ((!forceQuantity && item.ambiguo) || !targetQty || targetQty <= 0) {
+    return {
+      ok: false,
+      reason: item.motivo_duvida || 'Quantidade invalida ou item marcado como ambiguo',
+    };
+  }
+
+  const queries = buildSearchQueries(item.termo_busca);
+  const constraints = extractStrictConstraints(item.termo_busca);
+
+  let chosen = null;
+
+  for (const query of queries) {
+    const cards = await fetchProductCards(page, query, filterState);
+    if (cards.length === 0) continue;
+
+    let candidates = cards.map((c) => {
+      const catNorm = normalizeText(c.category);
+      const footerNorm = normalizeText(c.footerTags.join(' '));
+      const titleNorm = normalizeText(c.title);
+      const isGeneric = catNorm.includes('GENERICO') || /\bGENERICO\b/.test(footerNorm);
+      const isSimilar = catNorm.includes('SIMILAR') || /\bSIMILAR\b/.test(footerNorm);
+      const pricing = parseCardPricing(c.fullText);
+      return {
+        ...c,
+        titleNorm,
+        isGeneric,
+        isSimilar,
+        normalPrice: pricing.normalPrice,
+        bestCondPrice: pricing.bestCondPrice,
+        bestCondMinQty: pricing.bestCondMinQty,
+        price: pricing.normalPrice,
+      };
+    });
+
+    // 1. Trava de associacao
+    if (constraints.isCombo && constraints.comboPrefixes.length >= 2) {
+      candidates = candidates.filter((c) =>
+        constraints.comboPrefixes.every((pref) => c.titleNorm.includes(pref))
+      );
+    } else if (!constraints.isCombo) {
+      const nonCombo = candidates.filter((c) => !c.title.includes('+'));
+      if (nonCombo.length > 0) {
+        candidates = nonCombo;
+      }
+    }
+
+    if (candidates.length === 0) continue;
+
+    // 1b. Trava de Loperamida Cartela / Hospitalar (50x4, c/200, 25x4, HOSP)
+    if (constraints.wantHospitalar25x4) {
+      const hospOnly = candidates.filter(
+        (c) =>
+          /\b(HOSP|HOSPITALAR|50\s*X\s*4|25\s*X\s*4|200\s*CPRS|C\s*200)\b/.test(c.titleNorm) ||
+          /(50\s*X\s*4|25\s*X\s*4|C\/?\s*200)/i.test(c.title)
+      );
+      if (hospOnly.length === 0) continue;
+      candidates = hospOnly;
+    }
+
+    // 2. Trava de dosagem
+    if (constraints.dosages.length > 0) {
+      const withDosage = candidates.filter((c) =>
+        constraints.dosages.every((d) => new RegExp(`\\b${d}\\b`).test(c.titleNorm))
+      );
+      if (withDosage.length === 0) continue;
+      candidates = withDosage;
+    }
+
+    // 2b. Trava de forma farmaceutica
+    if (constraints.form) {
+      const withForm = candidates.filter((c) => matchesFormConstraint(c.titleNorm, constraints.form));
+      if (withForm.length === 0) continue;
+      candidates = withForm;
+    }
+
+    // 2c. Trava de variantes (NOITE vs DIA, ADULTO vs INFANTIL)
+    if (constraints.isNeolefrinNoite) {
+      const azulOnly = candidates.filter((c) => !/\bDIA\b/.test(c.titleNorm));
+      if (azulOnly.length === 0) continue;
+      candidates = azulOnly;
+    } else if (constraints.wantNoite) {
+      const noiteOnly = candidates.filter((c) => /\bNOITE\b/.test(c.titleNorm));
+      if (noiteOnly.length === 0) continue;
+      candidates = noiteOnly;
+    } else if (constraints.wantDia) {
+      const diaOnly = candidates.filter((c) => /\bDIA\b/.test(c.titleNorm));
+      if (diaOnly.length === 0) continue;
+      candidates = diaOnly;
+    }
+
+    if (constraints.wantAdulto) {
+      const adultoOnly = candidates.filter(
+        (c) => /\b(ADULTO|ADT)\b/.test(c.titleNorm) || !/\b(INF|INFANTIL|PED|PEDIATRICO)\b/.test(c.titleNorm)
+      );
+      if (adultoOnly.length === 0) continue;
+      candidates = adultoOnly;
+    } else if (constraints.wantInfantil) {
+      const infOnly = candidates.filter((c) => /\b(INF|INFANTIL|PED|PEDIATRICO)\b/.test(c.titleNorm));
+      if (infOnly.length === 0) continue;
+      candidates = infOnly;
+    }
+
+    // 3. Principio ativo -> SEMPRE generico
+    if (item.eh_principio_ativo) {
+      const genericsOnly = candidates.filter((c) => c.isGeneric);
+      if (genericsOnly.length > 0) {
+        candidates = genericsOnly;
+      } else {
+        const nonSimilars = candidates.filter((c) => !c.isSimilar && !c.title.includes(' - '));
+        if (nonSimilars.length > 0) {
+          candidates = nonSimilars;
+        }
+      }
+    }
+
+    // 4. Laboratorio
+    if (item.laboratorio) {
+      const labNorm = normalizeText(item.laboratorio);
+      const byLab = candidates.filter((c) => normalizeText(c.lab + ' ' + c.fullText).includes(labNorm));
+      if (byLab.length > 0) {
+        candidates = byLab;
+      }
+    }
+
+    // 5. Pontuacao + mais barato
+    const searchTokens = normalizeText(item.termo_busca)
+      .split(' ')
+      .filter((t) => t.length >= 2);
+
+    const scored = candidates.map((c) => {
+      const hits = searchTokens.filter((t) => c.titleNorm.includes(t)).length;
+      return { ...c, hits };
+    });
+
+    scored.sort((a, b) => {
+      if (b.hits !== a.hits) return b.hits - a.hits;
+      return a.price - b.price;
+    });
+
+    chosen = scored[0];
+    break;
+  }
+
+  if (!chosen) {
+    return {
+      ok: false,
+      reason: `Nao encontrei "${item.termo_busca}" com estoque disponivel`,
+    };
+  }
+
+  // Auto-desvio inteligente: se o card no Nexfar for EMS MARCAS ou MULTILAB (e nao for generico comum),
+  // NAO digita no Nexfar — redireciona automaticamente para o Mercado Farma!
+  const chosenLabNorm = normalizeText(chosen.lab || '');
+  if (!skipMinQtyPrompt && (chosenLabNorm.includes('EMS MARCAS') || chosenLabNorm.includes('MULTILAB'))) {
+    const detectedLab = chosenLabNorm.includes('EMS MARCAS') ? 'EMSMARCAS' : 'MULTILAB';
+    return {
+      ok: false,
+      redirectToMercadoFarma: {
+        ...item,
+        laboratorio: detectedLab,
+        destino: 'MERCADO_FARMA',
+      },
+    };
+  }
+
+  const cardLocator = page.locator('.MuiCardContent-root').nth(chosen.idx);
+
+  // Verifica Promocao Azul (Rebaixa) se o card tiver badge azul e nao estivermos forcando preco normal
+  let promoOption = null;
+  if (!skipMinQtyPrompt && chosen.hasBluePromo) {
+    try {
+      const promoRes = await inspectOrBuyInBluePromo(page, cardLocator, chosen, targetQty, { addIfMeetsMin: true });
+      if (promoRes?.addedInPromo) {
+        return {
+          ok: true,
+          matchedTitle: `${chosen.title} (PROMO)`,
+          lab: chosen.lab || '',
+          category: chosen.category || '',
+          price: Number.isFinite(promoRes.price) ? promoRes.price : null,
+        };
+      }
+      if (promoRes && !promoRes.addedInPromo && promoRes.minQty > targetQty) {
+        promoOption = promoRes;
+      }
+    } catch {
+      // Se falhar ao abrir promocao, segue com fluxo normal
+    }
+  }
+
+  // Verifica "Melhor condicao" normal (a partir de N un) mais barata que o preco normal
+  let bestCondOption = null;
+  if (
+    !skipMinQtyPrompt &&
+    chosen.bestCondMinQty > targetQty &&
+    Number.isFinite(chosen.bestCondPrice) &&
+    Number.isFinite(chosen.normalPrice) &&
+    chosen.bestCondPrice < chosen.normalPrice
+  ) {
+    bestCondOption = {
+      price: chosen.bestCondPrice,
+      minQty: chosen.bestCondMinQty,
+    };
+  }
+
+  // Se existe preco mais barato com quantidade minima maior, pergunta no Telegram antes de digitar!
+  if (!skipMinQtyPrompt && (promoOption || bestCondOption)) {
+    return {
+      ok: false,
+      decisionNeeded: {
+        item,
+        filterState,
+        matchedTitle: chosen.title,
+        lab: chosen.lab || '',
+        normalPrice: Number.isFinite(chosen.normalPrice) ? chosen.normalPrice : null,
+        promoOption,
+        bestCondOption,
+      },
+    };
+  }
+
+  // Lanca normalmente no card
+  const qtyInput = cardLocator.locator('input[type="number"]').first();
+  await qtyInput.scrollIntoViewIfNeeded();
+  await qtyInput.click();
+  await qtyInput.fill(String(targetQty));
+  await qtyInput.press('Enter');
+  await qtyInput.blur();
+  await page.waitForTimeout(800);
+
+  const appliedPrice =
+    chosen.bestCondMinQty > 0 && targetQty >= chosen.bestCondMinQty && Number.isFinite(chosen.bestCondPrice)
+      ? chosen.bestCondPrice
+      : chosen.normalPrice;
+
+  return {
+    ok: true,
+    matchedTitle: chosen.title,
+    lab: chosen.lab || '',
+    category: chosen.category || '',
+    price: Number.isFinite(appliedPrice) ? appliedPrice : null,
+  };
+}
+
+/**
+ * Executa a decisao escolhida pelo representante no Telegram para um item com quantidade minima.
+ */
+export async function executePriceDecision(decision, choice) {
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+  await ensureNexfarLoggedIn(page);
+
+  if (choice === 'normal') {
+    const res = await addItemToNexfarDraft(page, decision.item, decision.filterState, {
+      skipMinQtyPrompt: true,
+      forceQuantity: decision.item.quantidade,
+    });
+    if (!res.ok) return { message: `⚠️ Falha ao lancar no preco normal: ${res.reason}` };
+    const labLabel = res.lab ? ` [${res.lab}]` : '';
+    const priceLabel = res.price != null ? ` (R$ ${res.price.toFixed(2).replace('.', ',')})` : '';
+    return { message: `✅ Lancado no preco normal: ${res.matchedTitle}${labLabel} — Qtd: ${decision.item.quantidade}${priceLabel}` };
+  }
+
+  if (choice === 'bestcond' && decision.bestCondOption) {
+    const qty = decision.bestCondOption.minQty;
+    const res = await addItemToNexfarDraft(page, decision.item, decision.filterState, {
+      skipMinQtyPrompt: true,
+      forceQuantity: qty,
+    });
+    if (!res.ok) return { message: `⚠️ Falha ao lancar na melhor condicao: ${res.reason}` };
+    const labLabel = res.lab ? ` [${res.lab}]` : '';
+    const priceLabel = res.price != null ? ` (R$ ${res.price.toFixed(2).replace('.', ',')})` : '';
+    return { message: `✅ Lancado na Melhor Condicao: ${res.matchedTitle}${labLabel} — Qtd: ${qty}${priceLabel}` };
+  }
+
+  if (choice === 'promo' && decision.promoOption) {
+    const qty = decision.promoOption.minQty;
+    const queries = buildSearchQueries(decision.item.termo_busca);
+    const cards = await fetchProductCards(page, queries[0], decision.filterState);
+    const targetNorm = normalizeText(decision.matchedTitle);
+    const match = cards.find((c) => normalizeText(c.title) === targetNorm) || cards[0];
+    if (!match) return { message: '⚠️ Nao encontrei o produto para abrir a promocao.' };
+
+    const cardLoc = page.locator('.MuiCardContent-root').nth(match.idx);
+    const promoRes = await inspectOrBuyInBluePromo(page, cardLoc, { ...match, normalPrice: decision.normalPrice }, qty, {
+      addIfMeetsMin: true,
+      forceQty: qty,
+    });
+    if (!promoRes?.addedInPromo) {
+      return { message: '⚠️ Nao consegui lancar dentro da promocao. Tente lancar manualmente no Chrome.' };
+    }
+    const labLabel = decision.lab ? ` [${decision.lab}]` : '';
+    const priceLabel = Number.isFinite(promoRes.price) ? ` (R$ ${promoRes.price.toFixed(2).replace('.', ',')})` : '';
+    return { message: `✅ Lancado na Promocao (${promoRes.name}): ${decision.matchedTitle}${labLabel} — Qtd: ${qty}${priceLabel}` };
+  }
+
+  return { message: '⏭️ Item pulado.' };
+}
+
+/**
+ * Executa o lancamento completo em modo RASCUNHO no Nexfar (nunca finaliza o pedido).
+ */
+export async function submitDraftToNexfar(order, nexfarItems) {
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+
+  const clientNotice = await selectClientAndStartOrder(page, order);
+  const filterState = await applyCatalogFilters(page);
+
+  const added = [];
+  const pending = [];
+  const decisions = [];
+  const redirectedToMercadoFarma = [];
+
+  for (const item of nexfarItems) {
+    try {
+      const res = await addItemToNexfarDraft(page, item, filterState);
+      if (res.ok) {
+        added.push({ item, matchedTitle: res.matchedTitle, lab: res.lab, price: res.price });
+      } else if (res.redirectToMercadoFarma) {
+        redirectedToMercadoFarma.push(res.redirectToMercadoFarma);
+      } else if (res.decisionNeeded) {
+        decisions.push(res.decisionNeeded);
+      } else {
+        pending.push({ item, reason: res.reason });
+      }
+    } catch (err) {
+      pending.push({ item, reason: err.message });
+    }
+  }
+
+  const lines = [];
+  lines.push(`🏥 Cliente: ${order.razao_social || order.cnpj}`);
+  if (clientNotice) {
+    lines.push(`📌 Aviso Nexfar: ${clientNotice}`);
+  }
+  lines.push(`✅ Digitados no carrinho (rascunho): ${added.length}/${nexfarItems.length}`);
+  if (redirectedToMercadoFarma.length > 0) {
+    lines.push(`🌐 Redirecionados automaticamente para o Mercado Farma (EMS Marcas / Multilab): ${redirectedToMercadoFarma.length} item(ns)`);
+  }
+  if (decisions.length > 0) {
+    lines.push(`💰 Aguardando sua decisao de quantidade minima: ${decisions.length} item(ns) (veja abaixo)`);
+  }
+
+  if (added.length > 0) {
+    lines.push('');
+    added.forEach((a, i) => {
+      const labLabel = a.lab ? ` [${a.lab}]` : '';
+      const priceLabel = a.price != null ? ` (R$ ${a.price.toFixed(2).replace('.', ',')})` : '';
+      lines.push(`${i + 1}. ${a.matchedTitle}${labLabel} — Qtd: ${a.item.quantidade}${priceLabel}`);
+    });
+  }
+
+  if (pending.length > 0) {
+    lines.push('');
+    lines.push(`⚠️ Pendentes para conferencia manual (${pending.length}):`);
+    pending.forEach((p, i) => {
+      lines.push(`${i + 1}. ${p.item.termo_busca} (Qtd: ${p.item.quantidade}) — ${p.reason}`);
+    });
+  }
+
+  lines.push('');
+  lines.push('🛑 Pedido deixado em RASCUNHO no Chrome aberto para voce conferir e finalizar!');
+
+  return {
+    status: 'draft_ready',
+    addedCount: added.length,
+    pendingCount: pending.length,
+    decisions,
+    redirectedToMercadoFarma,
+    message: lines.join('\n'),
+  };
+}
+
+/**
+ * Altera um item especifico no carrinho ja aberto do Nexfar:
+ * 1. Clica no valor do pedido la em cima (header do carrinho)
+ * 2. Clica na aba PRODUTOS (ao lado de RESUMO)
+ * 3. Retira o item antigo (se solicitado)
+ * 4. Clica em VOLTAR
+ * 5. Pesquisa e adiciona SOMENTE o novo item pedido (se solicitado)
+ */
+export async function modifyCurrentNexfarCart(change) {
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+  await ensureNexfarLoggedIn(page);
+
+  const logs = [];
+
+  if (change.remover_termo) {
+    // 1. Clica no valor do pedido la em cima (carrinho) se ainda nao estiver na tela de carrinho
+    if (!page.url().includes('#/seller/cart')) {
+      const cartBtn = page.locator('.cart-list-slider button').first();
+      await cartBtn.waitFor({ state: 'visible', timeout: 8000 });
+      await cartBtn.click();
+      await page.waitForURL(/#\/seller\/cart/, { timeout: 10000 });
+      await page.waitForTimeout(1200);
+    }
+
+    // 2. Clica na aba PRODUTOS ao lado de RESUMO
+    const prodTab = page.locator('[role="tab"]:has-text("PRODUTOS"), button:has-text("PRODUTOS")').first();
+    await prodTab.waitFor({ state: 'visible', timeout: 8000 });
+    await prodTab.click();
+    await page.waitForTimeout(1500);
+
+    // 3. Pesquisa dentro da aba PRODUTOS pelo primeiro nome do item a remover
+    const firstWordRemove = normalizeText(change.remover_termo).split(' ')[0] || change.remover_termo;
+    const cartSearchInput = page.locator('input[placeholder="Pesquisar"]').first();
+    if (await cartSearchInput.isVisible({ timeout: 3000 })) {
+      await cartSearchInput.click();
+      await cartSearchInput.fill(firstWordRemove);
+      await cartSearchInput.press('Enter');
+      const searchBtn = page.locator('button:has-text("PESQUISAR")').first();
+      if (await searchBtn.isVisible({ timeout: 1500 })) {
+        await searchBtn.click();
+      }
+      await page.waitForTimeout(1800);
+    }
+
+    // Localiza o card correspondente no carrinho
+    const removeTokens = normalizeText(
+      `${change.remover_termo} ${change.remover_laboratorio || ''}`
+    )
+      .split(' ')
+      .filter((t) => t.length >= 2);
+
+    const cartCards = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('.MuiCardContent-root'));
+      return els.map((el, idx) => {
+        const lines = (el.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+        return {
+          idx,
+          title: lines[1] || lines[0] || '',
+          fullText: (el.innerText || '').slice(0, 500),
+        };
+      });
+    });
+
+    if (cartCards.length === 0) {
+      logs.push(`⚠️ Nao encontrei "${change.remover_termo}" no carrinho para remover.`);
+    } else {
+      const scored = cartCards
+        .map((c) => {
+          const norm = normalizeText(c.fullText);
+          const hits = removeTokens.filter((t) => norm.includes(t)).length;
+          return { ...c, hits };
+        })
+        .sort((a, b) => b.hits - a.hits);
+
+      const targetCard = scored[0];
+      const cardLoc = page.locator('.MuiCardContent-root').nth(targetCard.idx);
+
+      // Tenta clicar na lixeira vermelha (ultimo botao habilitado de icone vermelho no card)
+      const removedByTrash = await cardLoc.evaluate((el) => {
+        const btns = Array.from(el.querySelectorAll('button:not([disabled])'));
+        const redBtn = btns.reverse().find((b) => {
+          const color = window.getComputedStyle(b).color || '';
+          const m = color.match(/rgb\((\d+),\s*(\d+),\s*(\d+)/);
+          if (!m) return false;
+          const [r, g, bVal] = [Number(m[1]), Number(m[2]), Number(m[3])];
+          return r > 170 && g < 110 && bVal < 130;
+        });
+        if (redBtn) {
+          redBtn.click();
+          return true;
+        }
+        return false;
+      });
+
+      if (!removedByTrash) {
+        // Fallback: zera o input de quantidade para 0
+        const qtyInp = cardLoc.locator('input[type="number"]').first();
+        if (await qtyInp.isVisible({ timeout: 2000 })) {
+          await qtyInp.click();
+          await qtyInp.fill('0');
+          await qtyInp.press('Enter');
+          await qtyInp.blur();
+        }
+      }
+
+      await page.waitForTimeout(1200);
+      // Se aparecer modal de confirmacao de remocao, confirma
+      const confirmBtn = page.locator('[role="dialog"] button:has-text("SIM"), [role="dialog"] button:has-text("CONFIRMAR"), [role="dialog"] button:has-text("REMOVER")').first();
+      if (await confirmBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await confirmBtn.click();
+        await page.waitForTimeout(1000);
+      }
+
+      logs.push(`🗑️ Removido do carrinho: ${targetCard.title}`);
+    }
+
+    // 4. Clica em VOLTAR para retornar ao catalogo de produtos
+    const backBtn = page.locator('button:has-text("VOLTAR"), a:has-text("VOLTAR")').first();
+    if (await backBtn.isVisible({ timeout: 5000 })) {
+      await backBtn.click();
+      await page.waitForURL(/#\/seller\/product/, { timeout: 10000 });
+      await page.waitForTimeout(1500);
+    }
+  }
+
+  // 5. Pesquisa e adiciona SOMENTE o item novo pedido
+  if (change.adicionar_item && change.adicionar_item.termo_busca) {
+    const filterState = await applyCatalogFilters(page);
+    const itemToAdd = {
+      ...change.adicionar_item,
+      ambiguo: false,
+      motivo_duvida: '',
+    };
+    const res = await addItemToNexfarDraft(page, itemToAdd, filterState);
+    if (res.ok) {
+      const labLabel = res.lab ? ` [${res.lab}]` : '';
+      const priceLabel = res.price != null ? ` (R$ ${res.price.toFixed(2).replace('.', ',')})` : '';
+      logs.push(`✅ Adicionado: ${res.matchedTitle}${labLabel} — Qtd: ${itemToAdd.quantidade}${priceLabel}`);
+    } else {
+      logs.push(`⚠️ Nao consegui adicionar "${itemToAdd.termo_busca}": ${res.reason}`);
+    }
+  }
+
+  if (logs.length === 0) {
+    return { message: '⚠️ Nenhuma alteracao identificada no comando.' };
+  }
+
+  return { message: logs.join('\n') };
+}
+
+/**
+ * Clica no carrinho la em cima, clica em IR PARA PAGAMENTO e le todos os prazos disponiveis
+ * em "Condicoes de pagamento*" (sem enviar o pedido ainda).
+ */
+export async function goToNexfarPaymentAndListTerms() {
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+  await ensureNexfarLoggedIn(page);
+
+  // 1. Se nao estiver no pagamento nem no carrinho, clica no carrinho la em cima
+  if (!page.url().includes('#/seller/payment')) {
+    if (!page.url().includes('#/seller/cart')) {
+      const cartBtn = page.locator('.cart-list-slider button').first();
+      await cartBtn.waitFor({ state: 'visible', timeout: 8000 });
+      await cartBtn.click();
+      await page.waitForURL(/#\/seller\/cart/, { timeout: 10000 });
+      await page.waitForTimeout(1200);
+    }
+
+    // 2. Clica em IR PARA PAGAMENTO
+    const goPayBtn = page.locator('button:has-text("IR PARA PAGAMENTO")').first();
+    await goPayBtn.waitFor({ state: 'visible', timeout: 8000 });
+    await goPayBtn.click();
+    await page.waitForURL(/#\/seller\/payment/, { timeout: 10000 });
+    await page.waitForTimeout(1500);
+  }
+
+  // 3. Le valor total e forma de pagamento
+  const summary = await page.evaluate(() => {
+    const bodyText = document.body.innerText || '';
+    const totalMatch = bodyText.match(/VALOR TOTAL\s*(R\$\s*[\d.]+,\d{2})/i);
+    const totalValue = totalMatch ? totalMatch[1] : '';
+
+    const formSelect = Array.from(document.querySelectorAll('.MuiFormControl-root')).find((el) =>
+      /Forma de pagamento/i.test(el.innerText || '')
+    );
+    const paymentMethod = formSelect
+      ? (formSelect.querySelector('.MuiSelect-select, [role="combobox"]')?.innerText || '').trim()
+      : '';
+
+    return { totalValue, paymentMethod };
+  });
+
+  // 4. Abre o dropdown "Condicoes de pagamento*" e le todos os prazos
+  const termsSelect = page
+    .locator(
+      '.MuiFormControl-root:has-text("Condições de pagamento") .MuiSelect-select, ' +
+      '.MuiFormControl-root:has-text("Condições de pagamento") [role="combobox"], ' +
+      '.MuiFormControl-root:has-text("Condicoes de pagamento") .MuiSelect-select'
+    )
+    .first();
+
+  await termsSelect.waitFor({ state: 'visible', timeout: 8000 });
+  await termsSelect.click();
+  await page.waitForSelector('li[role="option"]', { timeout: 5000 });
+  await page.waitForTimeout(400);
+
+  const terms = await page.evaluate(() => {
+    return Array.from(document.querySelectorAll('li[role="option"]'))
+      .map((li) => (li.innerText || '').trim().replace(/\s+/g, ' '))
+      .filter(Boolean);
+  });
+
+  // Fecha o dropdown sem enviar ainda
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+
+  return {
+    totalValue: summary.totalValue,
+    paymentMethod: summary.paymentMethod,
+    terms,
+  };
+}
+
+/**
+ * Seleciona o prazo escolhido pelo representante, clica em ENVIAR PEDIDO e depois em CONFIRMAR.
+ */
+export async function selectTermAndSubmitNexfarOrder(termText) {
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+
+  if (!page.url().includes('#/seller/payment')) {
+    throw new Error('A tela de pagamento nao esta mais aberta no Chrome. Clique em "Ir para Pagamento" novamente.');
+  }
+
+  // 1. Abre "Condicoes de pagamento*" e escolhe o prazo
+  const termsSelect = page
+    .locator(
+      '.MuiFormControl-root:has-text("Condições de pagamento") .MuiSelect-select, ' +
+      '.MuiFormControl-root:has-text("Condições de pagamento") [role="combobox"], ' +
+      '.MuiFormControl-root:has-text("Condicoes de pagamento") .MuiSelect-select'
+    )
+    .first();
+
+  await termsSelect.waitFor({ state: 'visible', timeout: 8000 });
+  await termsSelect.click();
+  await page.waitForSelector('li[role="option"]', { timeout: 5000 });
+
+  const option = page.locator('li[role="option"]').filter({ hasText: termText }).first();
+  await option.waitFor({ state: 'visible', timeout: 5000 });
+  await option.click();
+  await page.waitForTimeout(800);
+
+  // 2. Clica em ENVIAR PEDIDO
+  const sendBtn = page.locator('button:has-text("ENVIAR PEDIDO")').first();
+  await sendBtn.waitFor({ state: 'visible', timeout: 8000 });
+  await sendBtn.click();
+
+  // 3. Aguarda modal "Enviar pedido" e clica em CONFIRMAR
+  const confirmBtn = page.locator('[role="dialog"] button:has-text("CONFIRMAR")').first();
+  await confirmBtn.waitFor({ state: 'visible', timeout: 8000 });
+  await confirmBtn.click();
+
+  await page.waitForTimeout(2500);
+
+  return {
+    message: `✅ Pedido ENVIADO e CONFIRMADO no Nexfar!\n📅 Prazo selecionado: ${termText}`,
+  };
+}
+
+/**
+ * Consulta o CNPJ completo (14 digitos) do cliente diretamente no Nexfar
+ * para ser colado na busca de loja do Mercado Farma.
+ */
+export async function lookupClientCnpjInNexfar(order) {
+  const rawCnpj = (order.cnpj || '').trim();
+  const digits = rawCnpj.replace(/\D/g, '');
+  if (digits.length === 14) {
+    return { cnpj: rawCnpj, digits };
+  }
+
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+  await ensureNexfarLoggedIn(page);
+
+  let razaoClean = stripAccents(order.razao_social || '');
+  if (normalizeText(razaoClean) === 'JIE') razaoClean = 'J I E';
+
+  const queries = buildClientSearchQueries(razaoClean, rawCnpj, digits);
+  const origin = getBaseOrigin();
+
+  for (const query of queries) {
+    const clientUrl = `${origin}/#/seller/client-selector?search=${buildSearchParam(query, false)}`;
+    await page.goto(clientUrl, { waitUntil: 'domcontentloaded' });
+    await page.locator('button:has-text("INICIAR PEDIDO")').first().waitFor({ state: 'visible', timeout: 7000 }).catch(() => {});
+    await page.waitForTimeout(800);
+
+    const cards = await page.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll('button')).filter((b) =>
+        (b.innerText || '').toUpperCase().includes('INICIAR PEDIDO')
+      );
+      return btns.map((btn) => {
+        const box = btn.closest('.MuiCard-root, .MuiPaper-root') || btn.parentElement;
+        return (box?.innerText || '').slice(0, 700);
+      });
+    });
+
+    if (cards.length === 0) continue;
+
+    let matchCard = null;
+    if (rawCnpj) {
+      matchCard = cards.find((text) => {
+        const upper = text.toUpperCase();
+        const onlyDigits = text.replace(/\D/g, '');
+        return (
+          upper.includes(rawCnpj.toUpperCase()) ||
+          upper.includes(`/${rawCnpj.toUpperCase()}`) ||
+          (digits.length >= 4 && onlyDigits.includes(digits))
+        );
+      });
+    }
+    if (!matchCard && cards.length === 1) {
+      matchCard = cards[0];
+    }
+
+    if (matchCard) {
+      const cnpjMatch = matchCard.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
+      if (cnpjMatch) {
+        return { cnpj: cnpjMatch[0], digits: cnpjMatch[0].replace(/\D/g, '') };
+      }
+    }
+  }
+
+  return null;
+}
