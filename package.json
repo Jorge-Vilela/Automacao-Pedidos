@@ -1,0 +1,19 @@
+{
+  "name": "automacao-pedidos",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Automacao de pedidos farmaceuticos via Telegram + Gemini + Playwright para Nexfar e Mercado Farma",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "abrir-navegador": "node src/scripts/abrirNavegador.js",
+    "check": "node --check src/index.js && node --check src/config.js && node --check src/ai/parser.js && node --check src/state/store.js && node --check src/drivers/browser.js && node --check src/drivers/nexfar.js && node --check src/drivers/mercadoFarma.js && node --check src/scripts/abrirNavegador.js"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "dotenv": "^16.4.7",
+    "grammy": "^1.35.0",
+    "playwright": "^1.52.0"
+  }
+}
