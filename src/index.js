@@ -332,8 +332,16 @@ bot.callbackQuery(/^both:(.+)$/, async (ctx) => {
           `• Pedido original: ${dec.item.quantidade} un a ${fmt(dec.normalPrice)}`,
         ];
         if (dec.promoOption) {
-          dLines.push(`• 🔵 Promocao (${dec.promoOption.name}): ${fmt(dec.promoOption.price)} (minimo: ${dec.promoOption.minQty} un)`);
-          decKb.text(`🔵 Aumentar p/ ${dec.promoOption.minQty} un na Promocao (${fmt(dec.promoOption.price)})`, `pricedec:${decId}:promo`).row();
+          if (dec.promoOption.isComboDetail) {
+            dLines.push(`• 🎁 COMBO (${dec.promoOption.name}): ${fmt(dec.promoOption.price)}/un`);
+            if (dec.promoOption.comboSummary) {
+              dLines.push(`  • ${dec.promoOption.comboSummary}`);
+            }
+            decKb.text(`🎁 Colocar 1x Combo (${dec.promoOption.name})`, `pricedec:${decId}:promo`).row();
+          } else {
+            dLines.push(`• 🔵 Promocao (${dec.promoOption.name}): ${fmt(dec.promoOption.price)} (minimo: ${dec.promoOption.minQty} un)`);
+            decKb.text(`🔵 Aumentar p/ ${dec.promoOption.minQty} un na Promocao (${fmt(dec.promoOption.price)})`, `pricedec:${decId}:promo`).row();
+          }
         }
         if (dec.bestCondOption) {
           dLines.push(`• 🟣 Melhor Condicao: ${fmt(dec.bestCondOption.price)} (minimo: ${dec.bestCondOption.minQty} un)`);
@@ -439,8 +447,16 @@ bot.callbackQuery(/^nexfar:(.+)$/, async (ctx) => {
       ];
 
       if (dec.promoOption) {
-        dLines.push(`• 🔵 Promocao (${dec.promoOption.name}): ${fmt(dec.promoOption.price)} (minimo: ${dec.promoOption.minQty} un)`);
-        decKb.text(`🔵 Aumentar p/ ${dec.promoOption.minQty} un na Promocao (${fmt(dec.promoOption.price)})`, `pricedec:${decId}:promo`).row();
+        if (dec.promoOption.isComboDetail) {
+          dLines.push(`• 🎁 COMBO (${dec.promoOption.name}): ${fmt(dec.promoOption.price)}/un`);
+          if (dec.promoOption.comboSummary) {
+            dLines.push(`  • ${dec.promoOption.comboSummary}`);
+          }
+          decKb.text(`🎁 Colocar 1x Combo (${dec.promoOption.name})`, `pricedec:${decId}:promo`).row();
+        } else {
+          dLines.push(`• 🔵 Promocao (${dec.promoOption.name}): ${fmt(dec.promoOption.price)} (minimo: ${dec.promoOption.minQty} un)`);
+          decKb.text(`🔵 Aumentar p/ ${dec.promoOption.minQty} un na Promocao (${fmt(dec.promoOption.price)})`, `pricedec:${decId}:promo`).row();
+        }
       }
       if (dec.bestCondOption) {
         dLines.push(`• 🟣 Melhor Condicao: ${fmt(dec.bestCondOption.price)} (minimo: ${dec.bestCondOption.minQty} un)`);
