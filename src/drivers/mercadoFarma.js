@@ -1,6 +1,29 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
 import { getOrOpenPage } from './browser.js';
 import { lookupClientCnpjInNexfar } from './nexfar.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DAILY_COMBOS_PATH = path.resolve(__dirname, '../data/dailyCombos.json');
+
+function loadDailyCombos(todayKey) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DAILY_COMBOS_PATH, 'utf8'));
+    if (raw && raw.date === todayKey && Array.isArray(raw.entries)) {
+      return raw.entries;
+    }
+  } catch {}
+  return null;
+}
+
+function saveDailyCombos(todayKey, entries) {
+  try {
+    fs.mkdirSync(path.dirname(DAILY_COMBOS_PATH), { recursive: true });
+    fs.writeFileSync(DAILY_COMBOS_PATH, JSON.stringify({ date: todayKey, entries }, null, 2), 'utf8');
+  } catch {}
+}
 
 function normalizeText(str) {
   return (str || '')
@@ -11,6 +34,65 @@ function normalizeText(str) {
     .replace(/[^A-Z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Avalia se um produto candidato do Mercado Farma corresponde EXATAMENTE ao pedido do cliente.
+ * Protege variantes criticas como "Allexofedrin D" vs "Allexofedrin 120mg", "Naridrin H" vs "Naridrin",
+ * dosagens, quantidades de comprimidos (C/10, C/30) e linhas (Kids, Aqua, Jet, Mulher, etc.).
+ * Retorna -1 se for incompativel, ou score >= 1 se casar.
+ */
+function scoreMercadoFarmaCandidate(wantedRaw, candidateRaw) {
+  const wanted = normalizeText(wantedRaw);
+  const candidate = normalizeText(candidateRaw);
+  if (!wanted || !candidate) return -1;
+
+  const wantedWords = wanted.split(' ').filter(Boolean);
+  const baseWord = wantedWords.find((w) => w.length >= 3 && !/^\d+$/.test(w)) || wantedWords[0];
+  if (!baseWord || !candidate.includes(baseWord)) return -1;
+
+  // Variantes de 1 letra criticas (ex: ALLEXOFEDRIN D vs ALLEXOFEDRIN 120MG; NARIDRIN H vs NARIDRIN)
+  for (const letter of ['D', 'H']) {
+    const re = new RegExp(`\\b${letter}\\b`);
+    const wantedHas = re.test(wanted);
+    const candHas = re.test(candidate);
+    if (wantedHas !== candHas) return -1;
+  }
+
+  // Variantes de linha/sabor/forma: se o cliente pediu, o candidato TEM que ter
+  const variantWords = [
+    'PEDIATRICO', 'KIDS', 'INFANTIL', 'MULHER', 'AQUA', 'JET', 'VOLUME',
+    'PLUS', 'MAX', 'COMPOSTO', 'MELATONINA', 'CABELOS', 'REFIL', 'BD',
+    'XAROPE', 'XPE', 'GOTAS', 'GTS', 'CREME', 'SPRAY', 'PASTILHA', 'CAPSULA',
+  ];
+  for (const vw of variantWords) {
+    if (wanted.includes(vw) && !candidate.includes(vw)) {
+      if (vw === 'XPE' && candidate.includes('XAROPE')) continue;
+      if (vw === 'XAROPE' && candidate.includes('XPE')) continue;
+      if (vw === 'GTS' && candidate.includes('GOTAS')) continue;
+      if (vw === 'GOTAS' && candidate.includes('GTS')) continue;
+      return -1;
+    }
+  }
+
+  // Numeros (dosagem ou qtd de comprimidos/ml): cada numero pedido precisa existir no candidato
+  const wantedNums = wantedWords.filter((w) => /^\d+$/.test(w));
+  for (const num of wantedNums) {
+    const numRe = new RegExp(`\\b${num}\\b`);
+    if (!numRe.test(candidate)) return -1;
+  }
+
+  // Calcula score por tokens casados (ignorando "C" de "C/10")
+  const meaningful = wantedWords.filter((w) => (w.length >= 2 || w === 'D' || w === 'H') && w !== 'DE' && w !== 'DA' && w !== 'DO' && w !== 'COM');
+  let hits = 0;
+  for (const t of meaningful) {
+    if (new RegExp(`\\b${t}\\b`).test(candidate) || (t.length >= 4 && candidate.includes(t))) {
+      hits++;
+    }
+  }
+
+  if (hits === 0) return -1;
+  return hits;
 }
 
 async function acceptCookiesIfVisible(page) {
@@ -62,22 +144,24 @@ async function selectStoreInMercadoFarma(page, cnpjInfo, fallbackName) {
     throw new Error('Nao foi possivel obter o CNPJ nem a razao social do cliente.');
   }
 
-  // Verifica se ja esta logado dentro da loja correta (CNPJ no topo esquerdo)
-  if (cnpjInfo?.cnpj) {
-    const headerHasCnpj = await page.evaluate((target) => {
-      return (document.body.innerText || '').includes(target);
-    }, cnpjInfo.cnpj);
-    if (headerHasCnpj) {
-      return;
-    }
-  }
-
   const storeInput = page.locator('input[placeholder*="Digite um CNPJ"], input[placeholder*="CNPJ"]').first();
-  if (!(await storeInput.isVisible({ timeout: 2500 }).catch(() => false))) {
-    const headerStore = page.locator('header, nav').locator('text=/\\d{2}\\.\\d{3}\\.\\d{3}\\/\\d{4}-\\d{2}/').first();
-    if (await headerStore.isVisible({ timeout: 1500 }).catch(() => false)) {
-      await headerStore.click().catch(() => {});
+
+  // Sempre que ja estiver dentro de alguma loja, passa o mouse em "Sair" -> clica em "Personificar outra loja"
+  if (!(await storeInput.isVisible({ timeout: 2000 }).catch(() => false))) {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(300);
+    const sairBtn = page.locator('header, nav').locator('text="Sair"').first();
+    const sairFallback = page.locator('button:has-text("Sair"), a:has-text("Sair"), span:has-text("Sair")').first();
+    const targetSair = (await sairBtn.isVisible({ timeout: 2000 }).catch(() => false)) ? sairBtn : sairFallback;
+
+    if (await targetSair.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await targetSair.hover().catch(() => {});
       await page.waitForTimeout(1500);
+      const personificarOpt = page.getByText('Personificar outra loja', { exact: false }).first();
+      if (await personificarOpt.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await personificarOpt.click();
+        await page.waitForTimeout(2500);
+      }
     }
   }
 
@@ -101,35 +185,86 @@ async function selectStoreInMercadoFarma(page, cnpjInfo, fallbackName) {
 
     await page.waitForTimeout(3000);
   }
+
+  // Trava de seguranca: confirma que a loja selecionada tem o CNPJ certo
+  if (cnpjInfo?.cnpj) {
+    const confirmed = await page.evaluate((target) => {
+      return (document.body.innerText || '').includes(target);
+    }, cnpjInfo.cnpj);
+    if (!confirmed) {
+      throw new Error(
+        `Nao consegui trocar a loja no Mercado Farma para ${cnpjInfo.cnpj}. Troque manualmente para essa loja e tente novamente.`
+      );
+    }
+  }
 }
 
 /**
  * Na tela "Pedido massivo" (MULTILAB), marca Mixfarma nas duas opcoes de distribuidores e confirma.
  */
 async function selectMixfarmaDistributors(page) {
+  const catalogAzBtn = page.locator('button:has-text("Catálogo A-Z")').first();
+  // Se o botao laranja "Catalogo A-Z" ja esta visivel, os distribuidores ja foram selecionados — nao mexe mais!
+  if (await catalogAzBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    return;
+  }
+
   const massivoLink = page.locator('a:has-text("Pedido massivo"), button:has-text("Pedido massivo")').first();
-  if (
-    !(await page.locator('button:has-text("Catálogo A-Z")').first().isVisible({ timeout: 2000 }).catch(() => false)) &&
-    (await massivoLink.isVisible({ timeout: 2000 }).catch(() => false))
-  ) {
+  if (await massivoLink.isVisible({ timeout: 2000 }).catch(() => false)) {
     await massivoLink.click();
     await page.waitForTimeout(2000);
   }
 
-  await page.evaluate(() => {
-    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
-    for (const cb of checkboxes) {
-      const container = cb.closest('label, div, li');
-      const text = (container?.innerText || '').trim();
-      if (!text || text.length > 80) continue;
+  // Confere novamente apos entrar em Pedido massivo se ja esta liberado o Catalogo A-Z
+  if (await catalogAzBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    return;
+  }
 
-      if (/Mixfarma/i.test(text)) {
-        if (!cb.checked) cb.click();
-      } else if (/Acripel/i.test(text)) {
-        if (cb.checked) cb.click();
+  await page.waitForTimeout(800);
+
+  // Clica diretamente nas duas opcoes de "Mixfarma - AL" (usando clique real do Playwright)
+  const mixTexts = page.getByText(/Mixfarma\s*-\s*AL/i);
+  const mixCount = await mixTexts.count().catch(() => 0);
+  for (let i = 0; i < mixCount; i++) {
+    const item = mixTexts.nth(i);
+    if (!(await item.isVisible({ timeout: 1000 }).catch(() => false))) continue;
+
+    // Verifica se o checkbox da linha ja esta marcado (subindo ate 3 niveis no DOM)
+    const alreadyChecked = await item.evaluate((el) => {
+      let node = el;
+      for (let d = 0; d < 4 && node; d++) {
+        const cb = node.querySelector('button[role="checkbox"], input[type="checkbox"]');
+        if (cb) {
+          return cb.tagName === 'INPUT'
+            ? Boolean(cb.checked)
+            : cb.getAttribute('aria-checked') === 'true' || cb.getAttribute('data-state') === 'checked';
+        }
+        node = node.parentElement;
       }
+      return false;
+    }).catch(() => false);
+
+    if (!alreadyChecked) {
+      // Tenta clicar no checkbox da linha; se nao achar, clica no proprio texto Mixfarma - AL
+      const clickedCb = await item.evaluate((el) => {
+        let node = el;
+        for (let d = 0; d < 4 && node; d++) {
+          const cb = node.querySelector('button[role="checkbox"], input[type="checkbox"]');
+          if (cb) {
+            cb.click();
+            return true;
+          }
+          node = node.parentElement;
+        }
+        return false;
+      }).catch(() => false);
+
+      if (!clickedCb) {
+        await item.click().catch(() => {});
+      }
+      await page.waitForTimeout(400);
     }
-  });
+  }
 
   await page.waitForTimeout(600);
 
@@ -209,21 +344,22 @@ async function addMultilabItems(page, multilabItems) {
     }
 
     try {
-      const firstWord = normalizeText(item.termo_busca).split(' ')[0] || item.termo_busca;
+      const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+      const firstWord = rawEan.length === 13 ? rawEan : (normalizeText(item.termo_busca).split(' ')[0] || item.termo_busca);
       await searchInp.click();
       await searchInp.fill('');
       await searchInp.fill(firstWord);
       await searchInp.press('Enter');
       await page.waitForTimeout(1800);
 
-      const tokens = normalizeText(item.termo_busca).split(' ').filter((t) => t.length >= 2);
-      const bestCard = await page.evaluate((searchTokens) => {
-        const dialog = document.querySelector('[role="dialog"], .MuiDialog-paper') || document;
+      const candidates = await page.evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+        const dialog = dialogs[dialogs.length - 1] || document;
         const cartBtns = Array.from(dialog.querySelectorAll('button')).filter((b) =>
           /R\$\s*[\d.,]+/.test(b.innerText || '')
         );
 
-        let best = null;
+        const out = [];
         for (let i = 0; i < cartBtns.length; i++) {
           const btn = cartBtns[i];
           const card = btn.closest('div[class*="card" i], div[class*="product" i], article') || btn.parentElement?.parentElement;
@@ -231,25 +367,22 @@ async function addMultilabItems(page, multilabItems) {
           const text = card.innerText || '';
           if (!/un\.\s*dispon/i.test(text)) continue;
 
-          const upper = text
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '')
-            .toUpperCase()
-            .replace(/(\d)([A-Z])/g, '$1 $2');
-
-          const hits = searchTokens.filter((t) => upper.includes(t)).length;
           const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
           const price = priceMatch ? Number.parseFloat(priceMatch[1].replace(/\./g, '').replace(',', '.')) : 999999;
-          const title = (text.split('\n').map((l) => l.trim()).filter(Boolean)[0] || '').slice(0, 90);
-
-          if (!best || hits > best.hits || (hits === best.hits && price < best.price)) {
-            best = { btnIdx: i, hits, price, title, distributor: 'Mixfarma - AL' };
-          }
+          const title = (text.split('\n').map((l) => l.trim()).filter(Boolean)[0] || '').slice(0, 120);
+          out.push({ btnIdx: i, price, title, fullText: text, distributor: 'Mixfarma - AL' });
         }
-        return best;
-      }, tokens);
+        return out;
+      });
 
-      if (!bestCard || bestCard.hits === 0) {
+      const bestCard =
+        (rawEan.length === 13 && (candidates.find((c) => c.fullText.includes(rawEan)) || candidates[0])) ||
+        candidates
+          .map((c) => ({ ...c, hits: scoreMercadoFarmaCandidate(item.termo_busca, `${c.title} ${c.fullText}`) }))
+          .filter((c) => c.hits > 0)
+          .sort((a, b) => (b.hits !== a.hits ? b.hits - a.hits : a.price - b.price))[0];
+
+      if (!bestCard) {
         pending.push({ item, reason: `Nao encontrei "${item.termo_busca}" disponivel em MULTILAB` });
         continue;
       }
@@ -298,63 +431,61 @@ async function addEmsMarcasItems(page, emsItems) {
     }
 
     try {
-      const firstWord = normalizeText(item.termo_busca).split(' ')[0] || item.termo_busca;
+      const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+      const firstWord = rawEan.length === 13 ? rawEan : (normalizeText(item.termo_busca).split(' ')[0] || item.termo_busca);
       await searchInp.click();
       await searchInp.fill('');
       await searchInp.fill(firstWord);
       await searchInp.press('Enter');
       await page.waitForTimeout(2000);
 
-      const tokens = normalizeText(item.termo_busca).split(' ').filter((t) => t.length >= 2);
-      const bestCard = await page.evaluate(
-        ({ searchTokens, wantedQty }) => {
-          const cartBtns = Array.from(document.querySelectorAll('button')).filter((b) =>
-            /R\$\s*[\d.,]+/.test(b.innerText || '')
-          );
+      const candidates = await page.evaluate((wantedQty) => {
+        const cartBtns = Array.from(document.querySelectorAll('button')).filter((b) =>
+          /R\$\s*[\d.,]+/.test(b.innerText || '')
+        );
 
-          let best = null;
-          for (let i = 0; i < cartBtns.length; i++) {
-            const btn = cartBtns[i];
-            const card = btn.closest('div[class*="card" i], div[class*="product" i], article') || btn.parentElement?.parentElement;
-            if (!card) continue;
-            const text = card.innerText || '';
-            const stockMatch = text.match(/(\d+)\s*un\.\s*dispon/i);
-            const stock = stockMatch ? Number.parseInt(stockMatch[1], 10) : 0;
-            if (stock <= 0) continue;
+        const out = [];
+        for (let i = 0; i < cartBtns.length; i++) {
+          const btn = cartBtns[i];
+          const card = btn.closest('div[class*="card" i], div[class*="product" i], article') || btn.parentElement?.parentElement;
+          if (!card) continue;
+          const text = card.innerText || '';
+          const stockMatch = text.match(/(\d+)\s*un\.\s*dispon/i);
+          const stock = stockMatch ? Number.parseInt(stockMatch[1], 10) : 0;
+          if (stock <= 0) continue;
 
-            const upper = text
-              .normalize('NFD')
-              .replace(/[\u0300-\u036f]/g, '')
-              .toUpperCase()
-              .replace(/(\d)([A-Z])/g, '$1 $2');
+          const isMixfarma = /MIXFARMA/i.test(text);
+          const hasEnoughStock = stock >= wantedQty;
+          const distPriority = isMixfarma && hasEnoughStock ? 2 : hasEnoughStock ? 1 : 0;
+          const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
+          const price = priceMatch ? Number.parseFloat(priceMatch[1].replace(/\./g, '').replace(',', '.')) : 999999;
 
-            const hits = searchTokens.filter((t) => upper.includes(t)).length;
-            const isMixfarma = /MIXFARMA/i.test(text);
-            const hasEnoughStock = stock >= wantedQty;
-            // Prioridade: 1) mais tokens correspondentes, 2) Mixfarma com estoque suficiente, 3) mais barato
-            const distPriority = isMixfarma && hasEnoughStock ? 2 : hasEnoughStock ? 1 : 0;
-            const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
-            const price = priceMatch ? Number.parseFloat(priceMatch[1].replace(/\./g, '').replace(',', '.')) : 999999;
+          const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+          const title = (lines.find((l) => l.length > 6 && !/^\d+[.,]\d+%$/.test(l)) || lines[0] || '').slice(0, 120);
+          const distributor = isMixfarma ? 'Mixfarma - AL' : /ACRIPEL/i.test(text) ? 'Acripel - AL' : 'Distribuidor';
 
-            const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-            const title = (lines.find((l) => l.length > 6 && !/^\d+[.,]\d+%$/.test(l)) || lines[0] || '').slice(0, 90);
-            const distributor = isMixfarma ? 'Mixfarma - AL' : /ACRIPEL/i.test(text) ? 'Acripel - AL' : 'Distribuidor';
+          out.push({ btnIdx: i, distPriority, price, title, fullText: text, distributor, stock });
+        }
+        return out;
+      }, item.quantidade);
 
-            if (
-              !best ||
-              hits > best.hits ||
-              (hits === best.hits && distPriority > best.distPriority) ||
-              (hits === best.hits && distPriority === best.distPriority && price < best.price)
-            ) {
-              best = { btnIdx: i, hits, distPriority, price, title, distributor, stock };
-            }
-          }
-          return best;
-        },
-        { searchTokens: tokens, wantedQty: item.quantidade }
-      );
+      const bestCard =
+        (rawEan.length === 13 &&
+          candidates
+            .filter((c) => c.fullText.includes(rawEan))
+            .sort((a, b) => (b.distPriority !== a.distPriority ? b.distPriority - a.distPriority : a.price - b.price))[0]) ||
+        (rawEan.length === 13 &&
+          candidates.sort((a, b) => (b.distPriority !== a.distPriority ? b.distPriority - a.distPriority : a.price - b.price))[0]) ||
+        candidates
+          .map((c) => ({ ...c, hits: scoreMercadoFarmaCandidate(item.termo_busca, `${c.title} ${c.fullText}`) }))
+          .filter((c) => c.hits > 0)
+          .sort((a, b) => {
+            if (b.hits !== a.hits) return b.hits - a.hits;
+            if (b.distPriority !== a.distPriority) return b.distPriority - a.distPriority;
+            return a.price - b.price;
+          })[0];
 
-      if (!bestCard || bestCard.hits === 0) {
+      if (!bestCard) {
         pending.push({ item, reason: `Nao encontrei "${item.termo_busca}" disponivel em EMS Marcas` });
         continue;
       }
@@ -373,73 +504,36 @@ async function addEmsMarcasItems(page, emsItems) {
     }
   }
 
-  // Clica em "Carrinho" la em cima na direita para revisar e ficar pronto para enviar
-  const topCartBtn = page.locator('a:has-text("Carrinho"), button:has-text("Carrinho")').first();
-  if (await topCartBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+  // Rola pro topo e clica em "Carrinho" la em cima na direita para revisar e ficar pronto para enviar
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForTimeout(400);
+  const topCartBtn = page.locator('header, nav').getByText('Carrinho', { exact: false }).first();
+  if (await topCartBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
     await topCartBtn.click();
-    await page.waitForTimeout(2200);
+    await page.waitForTimeout(2500);
+  } else {
+    const fallbackCart = page.getByText('Carrinho', { exact: false }).first();
+    if (await fallbackCart.isVisible({ timeout: 2500 }).catch(() => false)) {
+      await fallbackCart.click();
+      await page.waitForTimeout(2500);
+    }
   }
 
   return { added, pending };
 }
 
 /**
- * Fecha o modal ativo (Catalogo A-Z ou Lista de Combos) clicando exatamente no "X"
- * na mesma barra de titulo de "Lista de Combos" / "Catalogo A-Z" (com fallback para Escape).
+ * Fecha o modal ativo (Catalogo A-Z ou Lista de Combos) clicando no botao "Close" (X) do Radix/shadcn Dialog.
  */
 async function closeMercadoFarmaModal(page) {
-  const closed = await page.evaluate(() => {
-    // 1. Procura a barra de cabecalho contendo "Lista de Combos" ou "Catalogo A-Z" ou "Voltar"
-    const headers = Array.from(document.querySelectorAll('h1, h2, h3, h4, div, span')).filter((el) => {
-      const t = (el.innerText || '').trim();
-      return /^(Lista de Combos|Cat[aá]logo A-Z)$/i.test(t) && el.getBoundingClientRect().width > 0;
-    });
-
-    for (const h of headers) {
-      const hRect = h.getBoundingClientRect();
-      let bar = h.parentElement;
-      for (let i = 0; i < 3 && bar; i++) {
-        const candidates = Array.from(bar.querySelectorAll('button, [role="button"], svg'))
-          .map((el) => ({ el, r: el.getBoundingClientRect() }))
-          .filter(
-            ({ r }) =>
-              r.width > 0 &&
-              r.height > 0 &&
-              r.width < 60 &&
-              Math.abs(r.top - hRect.top) < 40 &&
-              r.left > hRect.right
-          )
-          .sort((a, b) => b.r.right - a.r.right);
-
-        if (candidates.length > 0) {
-          const target = candidates[0].el.closest('button, [role="button"]') || candidates[0].el;
-          target.click();
-          return true;
-        }
-        bar = bar.parentElement;
-      }
-    }
-
-    // 2. Fallback: botao/icone no canto superior direito do dialog
-    const dialog = document.querySelector('[role="dialog"], .MuiDialog-paper');
-    if (dialog) {
-      const dRect = dialog.getBoundingClientRect();
-      const btn = Array.from(dialog.querySelectorAll('button, [role="button"], svg'))
-        .map((el) => ({ el, r: el.getBoundingClientRect() }))
-        .filter(({ r }) => r.width > 0 && r.width < 60 && r.top - dRect.top < 70 && dRect.right - r.right < 70)
-        .sort((a, b) => b.r.right - a.r.right)[0];
-      if (btn) {
-        (btn.el.closest('button, [role="button"]') || btn.el).click();
-        return true;
-      }
-    }
-
-    return false;
-  });
-
-  if (!closed) {
-    await page.keyboard.press('Escape');
+  const closeBtn = page.locator('button:has-text("Close")').last();
+  if (await closeBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+    await closeBtn.click();
+    await page.waitForTimeout(1000);
+    return;
   }
+
+  await page.keyboard.press('Escape');
   await page.waitForTimeout(1000);
 }
 
@@ -454,22 +548,28 @@ async function scanMercadoFarmaCombos(page) {
   }
 
   await combosBtn.click();
-  await page.waitForTimeout(1800);
+  await page.waitForTimeout(2200);
 
-  const comboCount = await page.locator('[role="dialog"] button:has-text("Adicionar"), button:has-text("Adicionar")').count();
+  const dialogAddBtns = page.locator('[role="dialog"]').last().locator('button:has-text("Adicionar")');
+  const comboCount = await dialogAddBtns.count();
   const catalog = [];
 
   for (let cIdx = 0; cIdx < Math.min(comboCount, 6); cIdx++) {
-    const addBtns = page.locator('button:has-text("Adicionar")');
+    const addBtns = page.locator('[role="dialog"]').last().locator('button:has-text("Adicionar")');
     if ((await addBtns.count()) <= cIdx) break;
 
     await addBtns.nth(cIdx).click();
-    await page.waitForTimeout(1600);
+    await page.waitForTimeout(2000);
 
     const comboData = await page.evaluate(() => {
-      const dialog = document.querySelector('[role="dialog"], .MuiDialog-paper') || document;
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+      const dialog = dialogs[dialogs.length - 1] || document;
       const bodyText = dialog.innerText || '';
-      const headerLine = (bodyText.split('\n').map((l) => l.trim()).find((l) => l.length > 3 && !/^Voltar$/i.test(l)) || 'Combo');
+      const headerLine =
+        bodyText
+          .split('\n')
+          .map((l) => l.trim())
+          .find((l) => l.length > 3 && !/^Voltar$/i.test(l) && !/^Close$/i.test(l)) || 'Combo';
       const comboMinMatch = bodyText.match(/Quantidade m[ií]nima do combo\s*\d+\s*\/\s*(\d+)/i);
       const comboMinQty = comboMinMatch ? Number.parseInt(comboMinMatch[1], 10) : 1;
 
@@ -481,16 +581,35 @@ async function scanMercadoFarmaCombos(page) {
 
       const products = [];
       for (let i = 0; i < inputs.length; i++) {
-        const row = inputs[i].closest('div[class*="row" i], div[class*="item" i], div[class*="product" i], li') ||
-          inputs[i].parentElement?.parentElement?.parentElement;
+        // Sobe no DOM ate achar o card completo do produto (contem "R$" e apenas 1 input de quantidade)
+        let row = inputs[i].parentElement;
+        for (let depth = 0; depth < 8 && row && row !== dialog; depth++) {
+          const txt = row.innerText || '';
+          const inpCount = row.querySelectorAll('input').length;
+          if (/R\$\s*[\d.,]+/.test(txt) && txt.length > 20 && inpCount === 1) {
+            break;
+          }
+          if (inpCount > 1) {
+            row = null;
+            break;
+          }
+          row = row.parentElement;
+        }
         if (!row) continue;
+
         const text = row.innerText || '';
         const minMatch = text.match(/m[ií]n\.\s*(\d+)\s*un/i);
         const stMatch = text.match(/Pre[cç]o\s*ST:\s*R\$\s*([\d.]+,\d{2})/i);
         const liqMatch = text.match(/Pre[cç]o\s*L[ií]q\.:\s*R\$\s*([\d.]+,\d{2})/i);
-        const rawPrice = (stMatch || liqMatch)?.[1] || '';
+        const anyPriceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
+        const rawPrice = (stMatch || liqMatch || anyPriceMatch)?.[1] || '';
         const price = rawPrice ? Number.parseFloat(rawPrice.replace(/\./g, '').replace(',', '.')) : 999999;
-        const title = (text.split('\n').map((l) => l.trim()).filter(Boolean)[0] || '').slice(0, 100);
+
+        const lines = text
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l.length > 3 && !/^R\$/.test(l) && !/^\d+$/.test(l) && !/^[-+]$/.test(l) && !/EAN|Pre[cç]o|Desc|Estoque/i.test(l));
+        const title = (lines[0] || '').slice(0, 120);
         const minQty = Math.max(comboMinQty, minMatch ? Number.parseInt(minMatch[1], 10) : 1);
 
         if (title) {
@@ -568,14 +687,19 @@ async function addItemInsideCombo(page, comboEntry, qty) {
   return false;
 }
 
+const dailyComboCache = { date: '', entries: [] };
+
 /**
- * Executa o lancamento em RASCUNHO no Mercado Farma (verificando Lista de Combos + EMS MARCAS + MULTILAB).
+ * Executa o lancamento em RASCUNHO no Mercado Farma (verificando Lista de Combos apenas para EMS MARCAS + MULTILAB).
  */
 export async function submitDraftToMercadoFarma(order, mfItems) {
-  let cnpjInfo = null;
-  try {
-    cnpjInfo = await lookupClientCnpjInNexfar(order);
-  } catch {}
+  // SEMPRE busca o CNPJ completo do cliente no Nexfar antes de abrir o Mercado Farma
+  const cnpjInfo = await lookupClientCnpjInNexfar(order);
+  if (!cnpjInfo?.cnpj) {
+    throw new Error(
+      `Nao encontrei o CNPJ do cliente "${order.razao_social || ''} ${order.cnpj || ''}" no Nexfar. Verifique o nome/final do CNPJ e tente novamente.`
+    );
+  }
 
   const page = await getOrOpenPage(config.mercadoFarmaUrl, 'mercadofarma');
   await ensureMercadoFarmaLoggedIn(page);
@@ -583,11 +707,30 @@ export async function submitDraftToMercadoFarma(order, mfItems) {
   await acceptCookiesIfVisible(page);
   await selectMixfarmaDistributors(page);
 
-  // 1. Verifica Lista de Combos disponiveis antes de ir ao Catalogo A-Z
+  // 1. Combos sao SOMENTE para itens EMS MARCAS e mudam por dia.
+  // Se o pedido so tiver MULTILAB, nao abre Lista de Combos.
+  // Se ja escaneou os combos hoje, usa a memoria do dia sem abrir a tela à toa!
+  const hasEmsItems = mfItems.some((i) => /EMS/i.test(i.laboratorio || ''));
+  const todayKey = new Date().toISOString().slice(0, 10);
   let comboCatalog = [];
-  try {
-    comboCatalog = await scanMercadoFarmaCombos(page);
-  } catch {}
+
+  if (hasEmsItems) {
+    const cachedToday = dailyComboCache.date === todayKey ? dailyComboCache.entries : loadDailyCombos(todayKey);
+    if (cachedToday !== null) {
+      dailyComboCache.date = todayKey;
+      dailyComboCache.entries = cachedToday;
+      comboCatalog = cachedToday;
+    } else {
+      try {
+        comboCatalog = await scanMercadoFarmaCombos(page);
+        if (comboCatalog.length > 0) {
+          dailyComboCache.date = todayKey;
+          dailyComboCache.entries = comboCatalog;
+          saveDailyCombos(todayKey, comboCatalog);
+        }
+      } catch {}
+    }
+  }
 
   const added = [];
   const pending = [];
@@ -600,15 +743,13 @@ export async function submitDraftToMercadoFarma(order, mfItems) {
       continue;
     }
 
-    const tokens = normalizeText(item.termo_busca).split(' ').filter((t) => t.length >= 2);
-    const matchingCombos = comboCatalog
-      .map((c) => {
-        const normTitle = normalizeText(c.title);
-        const hits = tokens.filter((t) => normTitle.includes(t)).length;
-        return { ...c, hits };
-      })
-      .filter((c) => c.hits >= Math.min(2, tokens.length))
-      .sort((a, b) => (b.hits !== a.hits ? b.hits - a.hits : a.price - b.price));
+    const isEmsItem = /EMS/i.test(item.laboratorio || '');
+    const matchingCombos = isEmsItem
+      ? comboCatalog
+          .map((c) => ({ ...c, hits: scoreMercadoFarmaCandidate(item.termo_busca, c.title) }))
+          .filter((c) => c.hits > 0)
+          .sort((a, b) => (b.hits !== a.hits ? b.hits - a.hits : a.price - b.price))
+      : [];
 
     const bestCombo = matchingCombos[0];
     if (bestCombo) {
@@ -776,10 +917,22 @@ export async function executeMercadoFarmaComboDecision(decision, choice) {
 export async function confirmAndSendMercadoFarmaOrder() {
   const page = await getOrOpenPage(config.mercadoFarmaUrl, 'mercadofarma');
 
+  let openSendBtn = page.locator('button:has-text("Enviar pedido")').first();
+  if (!(await openSendBtn.isVisible({ timeout: 2000 }).catch(() => false))) {
+    // Se ainda estiver no Catalogo A a Z, sobe pro topo e clica em "Carrinho" primeiro
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(400);
+    const topCartBtn = page.locator('header, nav').getByText('Carrinho', { exact: false }).first();
+    if (await topCartBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+      await topCartBtn.click();
+      await page.waitForTimeout(2500);
+    }
+  }
+
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await page.waitForTimeout(500);
 
-  const openSendBtn = page.locator('button:has-text("Enviar pedido")').first();
+  openSendBtn = page.locator('button:has-text("Enviar pedido")').first();
   await openSendBtn.waitFor({ state: 'visible', timeout: 8000 });
   await openSendBtn.click();
   await page.waitForTimeout(1500);

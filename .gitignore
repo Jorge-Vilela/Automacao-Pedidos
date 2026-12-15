@@ -3,3 +3,4 @@ node_modules/
 *.log
 tmp/
 browser-profile/
+src/data/dailyCombos.json
