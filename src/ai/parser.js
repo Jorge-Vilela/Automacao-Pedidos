@@ -87,6 +87,7 @@ Regras obrigatorias:
    - Se o cliente pedir "Generica Diprospan" ou "Dipropionato de Betametasona + Fosfato Dissodico de Betametasona", coloque termo_busca = "DIPROSPAN" e eh_principio_ativo = true (para buscar por DIPROSPAN e escolher o generico).
    - Se o cliente pedir "Loperamida cartela", coloque termo_busca = "LOPERAMIDA CARTELA 50X4" e eh_principio_ativo = true.
 4. Destino (SEPARACAO AUTOMATICA):
+   - Se a mensagem disser "SO NEO" / "SÓ NEO" / "SOMENTE NEO", coloque laboratorio = "NEO QUIMICA" em todos os itens (a menos que um item cite outro laboratorio) e remova "SO NEO" do nome do cliente.
    - Use destino = "MERCADO_FARMA" quando o item for da linha EMS MARCAS (ex: cliente citou "EMS MARCAS"/"EMSMARCAS" ou produtos de marca da linha EMS Marcas como Allexofedrin, Emsexpector, Secrelise, A Saude da Mulher, Celergin) -> coloque laboratorio = "EMSMARCAS".
    - Use destino = "MERCADO_FARMA" quando o item for da linha MULTILAB (ex: cliente citou "MULTILAB" ou produtos de marca da linha Multilab como Aleradina, Ampicilab, Antivirax, Aremaz, Benectrin, Benevran, Multigrip, Nimesilam) -> coloque laboratorio = "MULTILAB".
    - Todos os outros itens (genericos comuns, Neo Quimica, Medley, Cimed, Geolab, Teuto, Globo, Pharlab, Sandoz, etc., ou quando nao for EMS Marcas nem Multilab) -> destino = "NEXFAR".
@@ -97,8 +98,9 @@ function getClient() {
   return new GoogleGenAI({ apiKey: config.geminiApiKey });
 }
 
-const FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
-const ATTEMPT_TIMEOUT_MS = 25000;
+const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+const ATTEMPT_TIMEOUT_MS = 20000;
+const exhaustedModels = new Set();
 
 function withTimeout(promise, ms, label) {
   return Promise.race([
@@ -111,44 +113,259 @@ function withTimeout(promise, ms, label) {
 
 async function generateJsonWithRetry(payloadBuilder) {
   const ai = getClient();
-  const modelsToTry = [...new Set([config.geminiModel, ...FALLBACK_MODELS].filter(Boolean))];
+  const allModels = [...new Set([config.geminiModel, ...FALLBACK_MODELS].filter(Boolean))];
+  const availableModels = allModels.filter((m) => !exhaustedModels.has(m));
+  if (availableModels.length === 0) {
+    throw new Error('Cota diaria gratuita do Gemini esgotada em todos os modelos.');
+  }
+
   let lastError = null;
 
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const model = modelsToTry[attempt % modelsToTry.length];
-    try {
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model,
-          ...payloadBuilder(),
-        }),
-        ATTEMPT_TIMEOUT_MS,
-        model
-      );
-      return JSON.parse(response.text);
-    } catch (err) {
-      lastError = err;
-      const msg = String(err?.message || err || '');
-      const isTransient = /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|fetch failed|Timeout/i.test(msg);
-      const isNotFound = /404|NOT_FOUND|no longer available/i.test(msg);
-
-      if ((isTransient || isNotFound) && attempt < 5) {
-        const waitMs = isNotFound ? 300 : (attempt + 1) * 1500;
-        await new Promise((r) => setTimeout(r, waitMs));
-        continue;
+  for (let round = 0; round < 2; round++) {
+    for (const model of availableModels) {
+      if (exhaustedModels.has(model)) continue;
+      try {
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model,
+            ...payloadBuilder(),
+          }),
+          ATTEMPT_TIMEOUT_MS,
+          model
+        );
+        return JSON.parse(response.text);
+      } catch (err) {
+        lastError = err;
+        const msg = String(err?.message || err || '');
+        if (/429|RESOURCE_EXHAUSTED|limit exceeded/i.test(msg)) {
+          exhaustedModels.add(model);
+          continue;
+        }
+        if (/404|NOT_FOUND|no longer available/i.test(msg)) {
+          exhaustedModels.add(model);
+          continue;
+        }
+        if (/503|UNAVAILABLE|high demand|overloaded|fetch failed|Timeout/i.test(msg)) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        throw err;
       }
-      throw err;
     }
   }
 
   throw lastError;
 }
 
+const EMS_MARCAS_BRANDS = ['ALLEXOFEDRIN', 'EMSEXPECTOR', 'SECRELISE', 'SAUDE DA MULHER', 'CELERGIN'];
+const MULTILAB_BRANDS = ['ALERADINA', 'AMPICILAB', 'ANTIVIRAX', 'AREMAZ', 'BENECTRIN', 'BENEVRAN', 'MULTIGRIP', 'NIMESILAM'];
+const KNOWN_BRANDS = [
+  ...EMS_MARCAS_BRANDS,
+  ...MULTILAB_BRANDS,
+  'NEOLEFRIN', 'FLOMICIN', 'HISTAMIN', 'DORMEC', 'TANDENE', 'FLAVONID', 'GRIPNEW',
+  'NEOGERMINA', 'NEOTOSS', 'DORONA', 'NEO FOLICO', 'COLIRIO NEO', 'ACCU FRESH', 'NEO FRESH',
+  'REPOFLOR', 'CONFIRA', 'FERRONIL', 'SCAFLOGIN', 'NEXFLEN', 'TORSILAX',
+];
+
+const LAB_HINTS = [
+  ['EMSMARCAS', /\b(EMS\s*MARCAS|EMSMARCAS)\b/i],
+  ['MULTILAB', /\bMULTILAB\b/i],
+  ['NEO QUIMICA', /\b(NEO\s*QUIMICA|NEO)\b/i],
+  ['GEOLAB', /\bGEOLAB\b/i],
+  ['SANDOZ', /\bSANDOZ\b/i],
+  ['MEDLEY', /\bMEDLEY\b/i],
+  ['CIMED', /\bCIMED\b/i],
+  ['TEUTO', /\bTEUTO\b/i],
+  ['PHARLAB', /\bPHARLAB\b/i],
+  ['BIOLAB', /\bBIOLAB\b/i],
+  ['GLOBO', /\bGLOBO\b/i],
+  ['EUROFARMA', /\bEUROFARMA\b/i],
+];
+
+const ONLY_LAB_MAP = [
+  ['NEO QUIMICA', /^(NEO|NEO\s*QUIMICA)$/i],
+  ['EMS', /^EMS$/i],
+  ['GEOLAB', /^GEOLAB$/i],
+  ['MEDLEY', /^MEDLEY$/i],
+  ['CIMED', /^CIMED$/i],
+  ['TEUTO', /^TEUTO$/i],
+  ['SANDOZ', /^SANDOZ$/i],
+  ['PHARLAB', /^PHARLAB$/i],
+  ['EUROFARMA', /^EUROFARMA$/i],
+  ['GLOBO', /^GLOBO$/i],
+  ['BIOLAB', /^BIOLAB$/i],
+];
+
+function extractOnlyManufacturer(rawText) {
+  const norm = (rawText || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const m = norm.match(/\b(?:SO|SOMENTE|APENAS)\s+([A-Z]{2,}(?:\s+QUIMICA)?)\b/i);
+  if (!m) return { onlyLab: '', cleaned: rawText };
+
+  const token = m[1].trim().toUpperCase();
+  const mapped = ONLY_LAB_MAP.find(([, rx]) => rx.test(token));
+  const onlyLab = mapped ? mapped[0] : token;
+  const cleaned = rawText
+    .replace(/\b(?:S[OÓ]|SOMENTE|APENAS)\s+[A-Za-zÀ-ÿ]{2,}(?:\s+QU[IÍ]MICA)?\b/gi, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+  return { onlyLab, cleaned };
+}
+
+/**
+ * Parser local deterministico em JS (100% gratuito e instantaneo) usado automaticamente
+ * para pedidos em texto.
+ */
+export function parseTextOrderLocally(rawText) {
+  const { onlyLab, cleaned } = extractOnlyManufacturer((rawText || '').trim());
+  const cleanRaw = cleaned;
+
+  const lines = cleanRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  let razaoSocial = '';
+  let cnpj = '';
+  let itemSegments = [];
+
+  if (lines.length >= 2) {
+    // Formato multi-linha: primeira linha e o cliente, demais linhas sao os itens
+    const firstLine = lines[0];
+    const cnpjMatch = firstLine.match(/\b(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\d{4}-\d{2})\b/);
+    if (cnpjMatch) {
+      cnpj = cnpjMatch[1];
+      razaoSocial = firstLine.replace(cnpjMatch[0], '').trim();
+    } else {
+      razaoSocial = firstLine;
+    }
+    itemSegments = lines.slice(1);
+  } else {
+    // Formato tudo em 1 linha (ex: "Moura & Fidelis 60 nistatina + oxido 36 tadalafila 5mg ... 60-hctz 25mg NEO")
+    const oneLine = lines[0] || '';
+    const firstQtyMatch = oneLine.match(/^(.*?)\s+(\d{1,4})(?:\s*[-–]\s*|\s+)(.+)$/);
+    if (firstQtyMatch) {
+      const header = firstQtyMatch[1].trim();
+      const cnpjMatch = header.match(/\b(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\d{4}-\d{2})\b/);
+      if (cnpjMatch) {
+        cnpj = cnpjMatch[1];
+        razaoSocial = header.replace(cnpjMatch[0], '').trim();
+      } else {
+        razaoSocial = header;
+      }
+      const rest = `${firstQtyMatch[2]} ${firstQtyMatch[3]}`;
+      // Divide nos inicios de quantidade (numero isolado que NAO seja dosagem como 5mg, 20mg, 550 c/10, 100mg)
+      const parts = rest.split(
+        /(?=\b\d{1,3}(?:\s*-\s*|\s+)(?=[A-Za-zÀ-ÿ])(?!(?:mg|ml|mcg|g|ui|cp|cprs|comp|caps|un|cx|caixas|c\/)\b)(?!c\/))/i
+      );
+      itemSegments = parts.map((p) => p.trim()).filter(Boolean);
+    }
+  }
+
+  razaoSocial = razaoSocial
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (razaoSocial.toUpperCase() === 'JIE') razaoSocial = 'J I E';
+
+  const itens = [];
+  for (const seg of itemSegments) {
+    let quantidade = 0;
+    let body = seg;
+
+    // 1. Quantidade no inicio: "60 nistatina + oxido" ou "60-hctz 25mg NEO" ou "04- Ferronil comp"
+    const startQty = body.match(/^(\d{1,4})(?:\s*[-–]\s*|\s+)(.+)$/);
+    // 2. Quantidade no fim: "Losartana 50mg neo 60" ou "Gripnew com 20 - 6"
+    const endQty = body.match(/^(.+?)(?:\s*[-–]\s*|\s+)(\d{1,4})(?:\s*(?:cx|caixas|un|unidades))?$/i);
+
+    if (startQty) {
+      quantidade = Number.parseInt(startQty[1], 10);
+      body = startQty[2].trim();
+    } else if (endQty) {
+      quantidade = Number.parseInt(endQty[2], 10);
+      body = endQty[1].trim();
+    }
+
+    if (!body) continue;
+
+    // Expansoes de abreviacoes comuns de farmacia
+    body = body
+      .replace(/\bhctz\b/gi, 'HIDROCLOROTIAZIDA')
+      .replace(/\bclavulonato\b/gi, 'CLAVULANATO');
+
+    const bodyNoAccents = body.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    let laboratorio = '';
+    for (const [labName, rx] of LAB_HINTS) {
+      // Evita confundir "NEO" dentro de nomes de marca como "NEO FOLICO", "NEO BRASIL", "NEO FRESH"
+      if (labName === 'NEO QUIMICA' && /\bNEO\s*(FOLICO|BRASIL|FRESH|TOSS|GERMINA|LEFRIN)\b/i.test(bodyNoAccents)) {
+        continue;
+      }
+      if (rx.test(bodyNoAccents)) {
+        laboratorio = labName;
+        body = bodyNoAccents.replace(rx, ' ').replace(/\s+/g, ' ').trim();
+        break;
+      }
+    }
+
+    const upperBody = body.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+
+    let destino = 'NEXFAR';
+    if (laboratorio === 'EMSMARCAS' || EMS_MARCAS_BRANDS.some((b) => upperBody.includes(b))) {
+      destino = 'MERCADO_FARMA';
+      if (!laboratorio) laboratorio = 'EMSMARCAS';
+    } else if (laboratorio === 'MULTILAB' || MULTILAB_BRANDS.some((b) => upperBody.includes(b))) {
+      destino = 'MERCADO_FARMA';
+      if (!laboratorio) laboratorio = 'MULTILAB';
+    }
+
+    let termoBusca = upperBody.replace(/\b(CAIXAS|CAIXA|CX|UNIDADES|UN)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (/GENERICA?\s+DIPROSPAN/i.test(upperBody)) {
+      termoBusca = 'DIPROSPAN';
+    } else if (/LOPERAMIDA\s+CARTELA/i.test(upperBody)) {
+      termoBusca = 'LOPERAMIDA CARTELA 50X4';
+    }
+
+    if (onlyLab && !laboratorio && destino === 'NEXFAR') {
+      laboratorio = onlyLab;
+    }
+
+    const isKnownBrand = KNOWN_BRANDS.some((b) => upperBody.includes(b));
+    const ehPrincipioAtivo = !isKnownBrand || /GENERICA?\s+DIPROSPAN/i.test(upperBody);
+
+    itens.push({
+      nome_original: seg,
+      termo_busca: termoBusca,
+      quantidade,
+      laboratorio,
+      destino,
+      eh_principio_ativo: ehPrincipioAtivo,
+      ambiguo: quantidade <= 0,
+      motivo_duvida: quantidade <= 0 ? 'Quantidade nao identificada' : '',
+    });
+  }
+
+  return {
+    razao_social: razaoSocial,
+    cnpj,
+    somente_laboratorio: onlyLab,
+    observacoes: onlyLab ? `Filtro ativo: SOMENTE ${onlyLab} (JS local)` : '',
+    itens,
+  };
+}
+
 /**
  * Extrai pedido estruturado a partir de texto, foto ou audio.
+ * - Texto: usa SEMPRE o parser JavaScript local (instantaneo, 0 cota Gemini).
+ * - Foto / Audio: usa Gemini multimodal.
  * @param {{ text?: string, mediaBuffer?: Buffer, mimeType?: string }} input
  */
 export async function parseOrder(input) {
+  // Pedidos em texto vao direto pelo parser JavaScript local!
+  if (!input.mediaBuffer && input.text?.trim()) {
+    const localParsed = parseTextOrderLocally(input.text);
+    if (localParsed.itens.length > 0) {
+      return localParsed;
+    }
+  }
+
   const parts = [];
 
   if (input.mediaBuffer && input.mimeType) {
