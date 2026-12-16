@@ -1,5 +1,8 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { config } from '../config.js';
 import { getOrOpenPage } from './browser.js';
+import { resolveFromNexfarCatalog, resolveExactEanForLab } from '../data/nexfarCatalogIndex.js';
 
 function stripAccents(str) {
   return (str || '')
@@ -490,6 +493,9 @@ function buildSearchQueries(termoBusca) {
   if (norm.includes('NEO FOLICO') || norm === 'FOLICO') {
     return ['FOLICO'];
   }
+  if (norm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm)) {
+    return ['DECONGEX'];
+  }
 
   const hasCombo = raw.includes('+');
 
@@ -526,9 +532,10 @@ function extractStrictConstraints(termoBusca) {
   const dosageMatches = [...norm.matchAll(/\b(\d+)\s*(MG|ML|MCG|G|UI)\b/g)].map((m) => m[1]);
 
   const isDiprospan = norm.includes('DIPROSPAN') || (norm.includes('BETAMETASONA') && norm.includes('DIPROPIONATO'));
+  const isDecongex = norm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm);
 
   // Se for associacao com "+", expande abreviacoes e exige presenca do prefixo (4 letras) de CADA componente
-  const comboParts = !isDiprospan && termoBusca.includes('+')
+  const comboParts = !isDiprospan && !isDecongex && termoBusca.includes('+')
     ? termoBusca.split('+').map(expandComboPart).filter(Boolean)
     : [];
   const comboPrefixes = comboParts.map((w) => w.slice(0, 4));
@@ -540,6 +547,16 @@ function extractStrictConstraints(termoBusca) {
   else if (/\b(SACHE|SACHES|PO)\b/.test(norm)) form = 'SACHE';
   else if (/\b(CREME|POMADA|POM|GEL)\b/.test(norm)) form = 'TOPICO';
   else if (/\b(CP|COMP|COMPRIMIDO|COMPRIMIDOS|CPRS|CAP|CAPS|CAPSULA|CAPSULAS)\b/.test(norm)) form = 'COMPRIMIDO';
+
+  // Regra especifica Decongex / Bronfeniramina+Fenilefrina:
+  // C/12 = comprimido, 20ML = gotas/gts, 120ML = xarope/xrp
+  if (isDecongex) {
+    if (form === 'GOTAS' && !dosageMatches.includes('20')) {
+      dosageMatches.push('20');
+    } else if (form === 'XAROPE' && !dosageMatches.includes('120')) {
+      dosageMatches.push('120');
+    }
+  }
 
   // Variantes especificas (NOITE vs DIA, ADULTO vs INFANTIL, CARTELA/HOSPITALAR 25X4)
   const wantNoite = /\bNOITE\b/.test(norm);
@@ -561,12 +578,14 @@ function extractStrictConstraints(termoBusca) {
     ? explicitPack[1]
     : implicitPack && implicitNum > 0 && implicitNum <= 60
       ? implicitPack[1]
-      : null;
+      : isDecongex && form === 'COMPRIMIDO'
+        ? '12'
+        : null;
 
   return {
     dosages: [...new Set(dosageMatches)],
     comboPrefixes: [...new Set(comboPrefixes)],
-    isCombo: !isDiprospan && termoBusca.includes('+'),
+    isCombo: !isDiprospan && !isDecongex && termoBusca.includes('+'),
     form: isNeolefrinNoite ? 'COMPRIMIDO' : form,
     packCount,
     wantNoite,
@@ -607,16 +626,107 @@ function matchesFormConstraint(titleNorm, form) {
   return true;
 }
 
-async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
-  const origin = getBaseOrigin();
-  const productUrl = `${origin}/#/seller/product?search=${buildSearchParam(searchQuery, true, { ...filterState, page: pageNum })}`;
-  await page.goto(productUrl, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(2200);
+async function ensureCatalogFiltersActive(page) {
+  // Garante "ESTOQUE DISPONIVEL" marcado na lateral direita
+  try {
+    const clickedStock = await page.evaluate(() => {
+      const labels = Array.from(document.querySelectorAll('label, span, div'));
+      const stockEl = labels.find((el) => {
+        const t = (el.innerText || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().trim();
+        return t === 'ESTOQUE DISPONIVEL';
+      });
+      if (!stockEl) return false;
+      const container = stockEl.closest('label') || stockEl.parentElement;
+      const cb = container?.querySelector('input[type="checkbox"]');
+      if (cb && !cb.checked) {
+        (stockEl.closest('label') || cb).click();
+        return true;
+      }
+      return false;
+    });
+    if (clickedStock) await page.waitForTimeout(1000);
+  } catch {}
 
-  return page.evaluate(() => {
+  // Garante "Melhor Condicao" em Ordenar por
+  try {
+    const sortSelect = page.locator('.search-option-sort [role="combobox"], .search-option-sort [role="button"], .search-option-sort .MuiSelect-select').first();
+    if (await sortSelect.isVisible({ timeout: 1200 }).catch(() => false)) {
+      const currentText = (await sortSelect.innerText()).trim();
+      if (!/Melhor Condi/i.test(currentText)) {
+        await sortSelect.click();
+        const bestCondOption = page.locator('li[role="option"]:has-text("Melhor Condição"), li[role="option"]:has-text("Melhor Condicao")').first();
+        if (await bestCondOption.isVisible({ timeout: 2000 }).catch(() => false)) {
+          await bestCondOption.click();
+          await page.waitForTimeout(900);
+        }
+      }
+    }
+  } catch {}
+
+  // Garante "36" em Exibicao
+  try {
+    const sizeSelect = page.locator('.search-option-item:has-text("Exibição") [role="combobox"], .search-option-item:has-text("Exibição") .MuiSelect-select').first();
+    if (await sizeSelect.isVisible({ timeout: 1200 }).catch(() => false)) {
+      const currentSize = (await sizeSelect.innerText()).trim();
+      if (currentSize !== '36') {
+        await sizeSelect.click();
+        const opt36 = page.locator('li[role="option"]:has-text("36")').first();
+        if (await opt36.isVisible({ timeout: 2000 }).catch(() => false)) {
+          await opt36.click();
+          await page.waitForTimeout(800);
+        }
+      }
+    }
+  } catch {}
+}
+
+async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
+  if (pageNum === 1) {
+    const origin = getBaseOrigin();
+    const productUrl = `${origin}/#/seller/product?search=${buildSearchParam(searchQuery, true, { ...filterState, page: 1 })}`;
+    await page.goto(productUrl, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(2000);
+    await ensureCatalogFiltersActive(page);
+  } else {
+    // Rola ate o final da pagina e clica no botao da proxima pagina (paginacao real do Nexfar)
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await page.waitForTimeout(600);
+
+    const pageNumBtn = page
+      .locator(`.MuiPagination-root button:has-text("${pageNum}"), nav[aria-label*="pagination" i] button:has-text("${pageNum}")`)
+      .first();
+    const nextBtn = page
+      .locator('button[aria-label="Go to next page"], button[aria-label*="próxima" i], button[aria-label*="proxima" i], .MuiPagination-root button[aria-label*="next" i]')
+      .first();
+
+    if (await pageNumBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await pageNumBtn.scrollIntoViewIfNeeded();
+      await pageNumBtn.click();
+      await page.waitForTimeout(2200);
+    } else if (await nextBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await nextBtn.scrollIntoViewIfNeeded();
+      await nextBtn.click();
+      await page.waitForTimeout(2200);
+    } else {
+      return { cards: [], hasNextPage: false };
+    }
+  }
+
+  // Rola rapidamente ate embaixo para verificar se ha proxima pagina na barra de paginacao
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await page.waitForTimeout(300);
+
+  return page.evaluate((currentPage) => {
     const els = Array.from(document.querySelectorAll('.MuiCardContent-root'));
-    const nextBtn = document.querySelector('button[aria-label="Go to next page"]');
-    const hasNextPage = Boolean(nextBtn && !nextBtn.disabled && !nextBtn.className.includes('Mui-disabled'));
+    const nextBtn = document.querySelector(
+      'button[aria-label="Go to next page"], button[aria-label*="próxima" i], button[aria-label*="proxima" i], .MuiPagination-root button[aria-label*="next" i]'
+    );
+    const nextPageNumBtn = Array.from(document.querySelectorAll('.MuiPagination-root button, nav[aria-label*="pagination" i] button')).find(
+      (b) => (b.innerText || '').trim() === String(currentPage + 1) && !b.disabled
+    );
+    const hasNextPage = Boolean(
+      nextPageNumBtn || (nextBtn && !nextBtn.disabled && !nextBtn.className.includes('Mui-disabled'))
+    );
 
     const cards = els
       .map((el, idx) => {
@@ -653,7 +763,7 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
       .filter(Boolean);
 
     return { cards, hasNextPage };
-  });
+  }, pageNum);
 }
 
 /**
@@ -1028,13 +1138,21 @@ async function inspectOrBuyInBluePromo(
     return res;
   }
 
-  // Se houver MAIS DE 1 promocao azul (ex: Dipirona com 3 promocoes), inspeciona TODAS e pergunta no Telegram!
+  // Se houver MAIS DE 1 promocao azul, NAO abre uma por uma — le Nome + Preco direto da tabela e pergunta no Telegram!
   if (promoRows.length > 1) {
-    const inspected = [];
-    for (const r of promoRows.slice(0, 4)) {
-      const res = await processRow(r, false);
-      if (res) inspected.push(res);
-    }
+    const inspected = promoRows.slice(0, 6).map((r) => {
+      const price = parseBrlNumber(r.tablePriceRaw);
+      const minInName = r.name.match(/MIN\s*(\d+)\s*UN/i);
+      const minQty = minInName ? Number.parseInt(minInName[1], 10) : 1;
+      return {
+        addedInPromo: false,
+        isComboDetail: r.isComboDetail,
+        rowIdx: r.rowIdx,
+        name: r.name,
+        price,
+        minQty,
+      };
+    });
     await clickTopRightX();
     return { multiPromos: inspected };
   }
@@ -1067,7 +1185,15 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
 
   const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
   const isEanSearch = rawEan.length === 13;
-  const queries = isEanSearch ? [rawEan] : buildSearchQueries(item.termo_busca);
+  const catalogHints = isEanSearch
+    ? []
+    : resolveFromNexfarCatalog(item.termo_busca, {
+        ehPrincipioAtivo: Boolean(item.eh_principio_ativo),
+        laboratorio: item.laboratorio || '',
+      });
+  const queries = isEanSearch
+    ? [rawEan]
+    : [...new Set([...catalogHints, ...buildSearchQueries(item.termo_busca)])];
   const constraints = extractStrictConstraints(item.termo_busca);
 
   let chosen = null;
@@ -1829,4 +1955,146 @@ export async function lookupClientCnpjInNexfar(order) {
   }
 
   return null;
+}
+
+/**
+ * Importacao rapida em lote via arquivo .CSV no Nexfar (usada quando o pedido e de um laboratorio especifico,
+ * como "SO NEO", "SO EMS", "SO EUROFARMA", etc.).
+ * Converte automaticamente os itens usando os EANs salvos no catalogo local do Nexfar.
+ */
+export async function importCsvDraftToNexfar(order, nexfarItems) {
+  const onlyLab = order.somente_laboratorio || '';
+  const resolved = [];
+  const unresolved = [];
+
+  for (const item of nexfarItems) {
+    if (item.ambiguo || !item.quantidade || item.quantidade <= 0) {
+      unresolved.push({ item, reason: item.motivo_duvida || 'Quantidade invalida' });
+      continue;
+    }
+
+    const explicitEan = (item.ean || '').replace(/\D/g, '');
+    if (explicitEan.length === 13) {
+      resolved.push({ item, ean: explicitEan, matchedName: item.termo_busca });
+      continue;
+    }
+
+    const match = resolveExactEanForLab(item.termo_busca, item.laboratorio || onlyLab, {
+      ehPrincipioAtivo: Boolean(item.eh_principio_ativo),
+    });
+    if (match?.ean) {
+      resolved.push({ item, ean: match.ean, matchedName: match.nome });
+    } else {
+      unresolved.push({ item, reason: `EAN nao encontrado para "${item.termo_busca}" em ${onlyLab || 'Nexfar'}` });
+    }
+  }
+
+  if (resolved.length === 0) {
+    throw new Error(`Nao consegui resolver nenhum EAN para ${onlyLab || 'o laboratorio'} no catalogo salvo.`);
+  }
+
+  // Gera CSV no formato oficial do Nexfar ("Modelo CSV.csv")
+  const csvLines = ['EAN ou SKU*;Quantidade*;Preco desejado;Usar oferta'];
+  for (const r of resolved) {
+    csvLines.push(`${r.ean};${r.item.quantidade};;SIM`);
+  }
+
+  const tmpDir = path.resolve(process.cwd(), 'tmp');
+  await fs.mkdir(tmpDir, { recursive: true });
+  const csvPath = path.join(tmpDir, `nexfar-import-${Date.now()}.csv`);
+  await fs.writeFile(csvPath, csvLines.join('\n'), 'utf8');
+
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+  const clientNotice = await selectClientAndStartOrder(page, order);
+
+  // 1. Clica no botao flutuante de importacao em lote no canto inferior direito
+  const fab = page.locator('.button-floating-container button, .button-floating-container').first();
+  await fab.waitFor({ state: 'visible', timeout: 8000 });
+  await fab.click();
+  await page.waitForTimeout(900);
+
+  // 2. Seleciona "POR ARQUIVO" -> "INICIAR IMPORTACAO"
+  await page.locator('button:has-text("POR ARQUIVO")').first().click();
+  await page.waitForTimeout(400);
+  await page.locator('button:has-text("INICIAR IMPORTAÇÃO"), button:has-text("INICIAR IMPORTACAO")').first().click();
+  await page.waitForTimeout(1400);
+
+  const dlg = page.locator('[role="dialog"]').first();
+
+  // 3. Seleciona Tabela de preco correspondente ao laboratorio (ex: OL NEO QUIMICA) ou TABELA NEGOCIADA ALAGOAS
+  const selectEl = dlg.locator('[role="combobox"], .MuiSelect-select').first();
+  await selectEl.click();
+  await page.waitForTimeout(700);
+
+  const labFirstWord = normalizeText(onlyLab).split(' ')[0] || '';
+  const labOpt = labFirstWord
+    ? page.locator(`li[role="option"]`).filter({ hasText: new RegExp(labFirstWord, 'i') }).first()
+    : null;
+  const negotiatedOpt = page.locator('li[role="option"]:has-text("TABELA NEGOCIADA")').first();
+
+  if (labOpt && (await labOpt.isVisible({ timeout: 1200 }).catch(() => false))) {
+    await labOpt.click();
+  } else if (await negotiatedOpt.isVisible({ timeout: 1200 }).catch(() => false)) {
+    await negotiatedOpt.click();
+  } else {
+    await page.locator('li[role="option"]').first().click();
+  }
+  await page.waitForTimeout(500);
+
+  // 4. Marca EAN + Sem impostos
+  await dlg.locator('label:has-text("EAN")').first().click();
+  await dlg.locator('label:has-text("Sem impostos")').first().click();
+  await page.waitForTimeout(500);
+
+  // 5. Envia o arquivo CSV no input[type="file"]
+  const fileInput = dlg.locator('input[type="file"]').first();
+  await fileInput.setInputFiles(csvPath);
+  await page.waitForTimeout(1200);
+
+  // 6. Clica em PROXIMO (Passo 3: Validar e adicionar produtos)
+  const nextBtn = dlg.locator('button:has-text("PRÓXIMO"), button:has-text("PROXIMO")').first();
+  if (await nextBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+    await nextBtn.click();
+    await page.waitForTimeout(3000);
+  }
+
+  // 7. Confirma adicao ao carrinho se houver botao ADICIONAR / IMPORTAR / CONFIRMAR
+  const confirmBtn = dlg
+    .locator('button:has-text("ADICIONAR"), button:has-text("IMPORTAR"), button:has-text("CONFIRMAR")')
+    .last();
+  if (
+    (await confirmBtn.isVisible({ timeout: 3000 }).catch(() => false)) &&
+    (await confirmBtn.isEnabled().catch(() => false))
+  ) {
+    await confirmBtn.click();
+    await page.waitForTimeout(2500);
+  }
+
+  await fs.unlink(csvPath).catch(() => {});
+
+  const lines = [];
+  lines.push(`🏥 Cliente: ${order.razao_social || order.cnpj}`);
+  if (clientNotice) lines.push(`📌 Aviso Nexfar: ${clientNotice}`);
+  lines.push(`⚡ Importacao CSV (${onlyLab || 'Nexfar'}): ${resolved.length}/${nexfarItems.length} item(ns) enviados!`);
+  lines.push('');
+  resolved.forEach((r, i) => {
+    lines.push(`${i + 1}. ${r.matchedName} (EAN: ${r.ean}) — Qtd: ${r.item.quantidade}`);
+  });
+
+  if (unresolved.length > 0) {
+    lines.push('');
+    lines.push(`⚠️ Sem EAN resolvido (${unresolved.length}):`);
+    unresolved.forEach((u, i) => {
+      lines.push(`${i + 1}. ${u.item.termo_busca} (Qtd: ${u.item.quantidade}) — ${u.reason}`);
+    });
+  }
+
+  lines.push('');
+  lines.push('🛑 Confira os itens importados no rascunho do Nexfar antes de ir para pagamento!');
+
+  return {
+    status: 'draft_ready',
+    addedCount: resolved.length,
+    message: lines.join('\n'),
+  };
 }

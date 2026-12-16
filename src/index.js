@@ -1,6 +1,7 @@
 import { Bot, InlineKeyboard } from 'grammy';
 import { config, validateConfig } from './config.js';
 import { parseOrder, reviseOrder, parseCartChange } from './ai/parser.js';
+import { parseSpreadsheetBuffer, parseDocxBuffer, tryParseGoogleUrl } from './ai/documentReader.js';
 import {
   savePendingOrder,
   getOrderById,
@@ -17,6 +18,7 @@ import {
 import { getOrOpenPage } from './drivers/browser.js';
 import {
   submitDraftToNexfar,
+  importCsvDraftToNexfar,
   modifyCurrentNexfarCart,
   goToNexfarPaymentAndListTerms,
   selectTermAndSubmitNexfarOrder,
@@ -115,6 +117,9 @@ function buildOrderKeyboard(orderId, order) {
   }
   if (nexfarCount > 0) {
     kb.text(`💊 Digitar no Nexfar (${nexfarCount})`, `nexfar:${orderId}`).row();
+    if (order.somente_laboratorio) {
+      kb.text(`⚡ Importar CSV rápido — ${order.somente_laboratorio} (${nexfarCount})`, `nexfar_csv:${orderId}`).row();
+    }
   }
   if (mfCount > 0) {
     kb.text(`🌐 Digitar no Mercado Farma (${mfCount})`, `mf:${orderId}`).row();
@@ -149,26 +154,26 @@ async function sendNexfarDecisions(ctx, decisions) {
 
     const promos = dec.promoOptions?.length ? dec.promoOptions : dec.promoOption ? [dec.promoOption] : [];
     promos.forEach((p, idx) => {
-      const shortName = (p.name || 'Promocao').slice(0, 32);
+      const shortName = (p.name || 'Promocao').slice(0, 30);
       if (p.isComboDetail) {
-        dLines.push(`• 🎁 COMBO ${idx + 1} (${p.name}): ${fmt(p.price)}/un`);
+        dLines.push(`• 🔵 PROMOÇÃO (COMBO) ${idx + 1}: ${p.name} — ${fmt(p.price)}/un`);
         if (p.comboSummary) dLines.push(`  • ${p.comboSummary}`);
-        decKb.text(`🎁 Combo ${idx + 1}: ${shortName} (${fmt(p.price)})`, `pricedec:${decId}:promo:${idx}`).row();
+        decKb.text(`🔵 PROMOÇÃO ${idx + 1}: ${fmt(p.price)} (${shortName})`, `pricedec:${decId}:promo:${idx}`).row();
       } else {
-        const qtyLabel = Math.max(p.minQty || 1, dec.item.quantidade);
-        dLines.push(`• 🔵 Promo ${idx + 1} (${p.name}): ${fmt(p.price)} (min: ${p.minQty || 1} un)`);
-        decKb.text(`🔵 Promo ${idx + 1}: ${qtyLabel} un a ${fmt(p.price)}`, `pricedec:${decId}:promo:${idx}`).row();
+        const minLabel = p.minQty > 1 ? ` (min: ${p.minQty} un)` : '';
+        dLines.push(`• 🔵 PROMOÇÃO ${idx + 1}: ${p.name} — ${fmt(p.price)}/un${minLabel}`);
+        decKb.text(`🔵 PROMOÇÃO ${idx + 1}: ${fmt(p.price)} (${shortName})`, `pricedec:${decId}:promo:${idx}`).row();
       }
     });
 
     const yellows = dec.yellowOptions?.length ? dec.yellowOptions : dec.bestCondOption ? [dec.bestCondOption] : [];
     yellows.forEach((y, idx) => {
       const discLabel = y.discount ? ` (${y.discount})` : '';
-      dLines.push(`• 🟡 Oferta Amarela: a partir de ${y.minQty} un por ${fmt(y.price)}${discLabel}`);
-      decKb.text(`🟡 Oferta: ${y.minQty} un a ${fmt(y.price)}`, `pricedec:${decId}:yellow:${idx}`).row();
+      dLines.push(`• 🟡 OFERTA: a partir de ${y.minQty} un — ${fmt(y.price)}/un${discLabel}`);
+      decKb.text(`🟡 OFERTA: ${y.minQty} un a ${fmt(y.price)}`, `pricedec:${decId}:yellow:${idx}`).row();
     });
 
-    decKb.text(`💵 Manter ${dec.item.quantidade} un no preco normal (${fmt(dec.normalPrice)})`, `pricedec:${decId}:normal`).row();
+    decKb.text(`💵 PREÇO NORMAL: ${dec.item.quantidade} un a ${fmt(dec.normalPrice)}`, `pricedec:${decId}:normal`).row();
     decKb.text('⏭️ Pular este item', `pricedec:${decId}:skip`);
 
     dLines.push('', 'Qual opcao voce quer usar?');
@@ -329,16 +334,54 @@ bot.on(['message:voice', 'message:audio'], async (ctx) => {
   }
 });
 
+bot.on('message:document', async (ctx) => {
+  const doc = ctx.message.document;
+  const fileName = (doc.file_name || '').toLowerCase();
+  const mime = (doc.mime_type || '').toLowerCase();
+  const caption = ctx.message.caption || '';
+
+  const statusMsg = await ctx.reply(`📄 Lendo arquivo "${doc.file_name || 'documento'}"...`);
+  try {
+    const buffer = await downloadTelegramFile(ctx, doc.file_id);
+    let order = null;
+
+    if (/\.(xlsx|xls|csv)$/i.test(fileName) || /spreadsheet|excel|csv/i.test(mime)) {
+      order = parseSpreadsheetBuffer(buffer, caption);
+    } else if (/\.docx$/i.test(fileName) || /wordprocessingml/i.test(mime)) {
+      order = await parseDocxBuffer(buffer, caption);
+    } else if (/\.txt$/i.test(fileName) || mime === 'text/plain') {
+      const txt = buffer.toString('utf8').trim();
+      order = await parseOrder({ text: caption ? `${caption}\n${txt}` : txt });
+    } else if (/\.pdf$/i.test(fileName) || mime === 'application/pdf') {
+      order = await parseOrder({ text: caption, mediaBuffer: buffer, mimeType: 'application/pdf' });
+    } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(fileName)) {
+      order = await parseOrder({ text: caption, mediaBuffer: buffer, mimeType: mime || 'image/jpeg' });
+    } else if (mime.startsWith('audio/') || /\.(ogg|mp3|m4a|wav|opus)$/i.test(fileName)) {
+      order = await parseOrder({ text: caption, mediaBuffer: buffer, mimeType: mime || 'audio/ogg' });
+    } else {
+      throw new Error('Formato nao suportado. Envie Excel (.xlsx/.xls/.csv), Word (.docx), PDF, TXT, foto, audio ou link do Google Docs/Sheets.');
+    }
+
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await handleParsedOrder(ctx, order);
+  } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(`Erro ao ler arquivo: ${err.message}`);
+  }
+});
+
 bot.on('message:text', async (ctx) => {
   const text = ctx.message.text.trim();
   if (!text || text.startsWith('/')) return;
 
   const statusMsg = await ctx.reply('🔎 Analisando pedido...');
   try {
-    const order = await parseOrder({ text });
+    const googleOrder = await tryParseGoogleUrl(text);
+    const order = googleOrder || (await parseOrder({ text }));
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await handleParsedOrder(ctx, order);
   } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(`Erro ao analisar pedido: ${err.message}`);
   }
 });
@@ -483,6 +526,33 @@ bot.callbackQuery(/^pricedec:([^:]+):(promo|bestcond|yellow|normal|skip)(?::(\d+
   } catch (err) {
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(`Erro ao aplicar decisao: ${err.message}`);
+  }
+});
+
+bot.callbackQuery(/^nexfar_csv:(.+)$/, async (ctx) => {
+  const orderId = ctx.match[1];
+  const record = getOrderById(orderId);
+  if (!record) {
+    await ctx.answerCallbackQuery({ text: 'Pedido expirado ou cancelado.' }).catch(() => {});
+    return;
+  }
+
+  const nexfarItems = record.order.itens.filter((i) => i.destino === 'NEXFAR');
+  if (nexfarItems.length === 0) {
+    await ctx.answerCallbackQuery({ text: 'Nao ha itens para o Nexfar neste pedido.' }).catch(() => {});
+    return;
+  }
+
+  await ctx.answerCallbackQuery({ text: 'Gerando CSV e importando no Nexfar...' }).catch(() => {});
+  const statusMsg = await ctx.reply(`⚡ Gerando CSV com EANs (${record.order.somente_laboratorio || 'Nexfar'}) e importando ${nexfarItems.length} item(ns)...`);
+  try {
+    const result = await importCsvDraftToNexfar(record.order, nexfarItems);
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    const kb = new InlineKeyboard().text('💳 Ir para Pagamento no Nexfar', 'nexfar_pay');
+    await ctx.reply(result.message, { reply_markup: kb });
+  } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(`Erro na importacao CSV do Nexfar: ${err.message}`);
   }
 });
 
