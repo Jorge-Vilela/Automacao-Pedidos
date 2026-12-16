@@ -531,6 +531,14 @@ function extractStrictConstraints(termoBusca) {
   // Dosagens seguidas de unidade (MG, ML, MCG, G, UI)
   const dosageMatches = [...norm.matchAll(/\b(\d+)\s*(MG|ML|MCG|G|UI)\b/g)].map((m) => m[1]);
 
+  // Equivalencia Diosmina + Hesperidina (Flavonid / Venaflon): 500mg = 450+50mg, 1000mg = 900+100mg
+  if (/\b(FLAVONID|VENAFLON|DIOSMINA)\b/.test(norm)) {
+    for (let i = 0; i < dosageMatches.length; i++) {
+      if (dosageMatches[i] === '500') dosageMatches[i] = '450';
+      if (dosageMatches[i] === '1000') dosageMatches[i] = '900';
+    }
+  }
+
   const isDiprospan = norm.includes('DIPROSPAN') || (norm.includes('BETAMETASONA') && norm.includes('DIPROPIONATO'));
   const isDecongex = norm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm);
 

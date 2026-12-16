@@ -47,6 +47,12 @@ export function resolveFromNexfarCatalog(termoBusca, { ehPrincipioAtivo = false,
   if (!words.length) return [];
 
   const dosageNums = [...qNorm.matchAll(/\b(\d+)\s*(MG|ML|MCG|G|UI)\b/g)].map((m) => m[1]);
+  if (/\b(FLAVONID|VENAFLON|DIOSMINA)\b/.test(qNorm)) {
+    for (let i = 0; i < dosageNums.length; i++) {
+      if (dosageNums[i] === '500') dosageNums[i] = '450';
+      if (dosageNums[i] === '1000') dosageNums[i] = '900';
+    }
+  }
   const packMatch = termoBusca.match(/\bC\s*\/\s*(\d{1,3})\b/i) || qNorm.match(/\b(?:C|COM)\s+(\d{1,3})\b/);
   const packNum = packMatch ? packMatch[1] : null;
   const labNorm = norm(laboratorio);
@@ -131,6 +137,12 @@ export function resolveExactEanForLab(termoBusca, laboratorio, { ehPrincipioAtiv
   const isDiprospan = qNorm.includes('DIPROSPAN') || (qNorm.includes('BETAMETASONA') && qNorm.includes('DIPROPIONATO'));
 
   const dosageNums = [...qNorm.matchAll(/\b(\d+)\s*(MG|ML|MCG|G|UI)\b/g)].map((m) => m[1]);
+  if (/\b(FLAVONID|VENAFLON|DIOSMINA)\b/.test(qNorm)) {
+    for (let i = 0; i < dosageNums.length; i++) {
+      if (dosageNums[i] === '500') dosageNums[i] = '450';
+      if (dosageNums[i] === '1000') dosageNums[i] = '900';
+    }
+  }
   const packMatch = termoBusca.match(/\bC\s*\/\s*(\d{1,3})\b/i) || qNorm.match(/\b(?:C|COM)\s+(\d{1,3})\b/);
   let packNum = packMatch ? packMatch[1] : null;
 
