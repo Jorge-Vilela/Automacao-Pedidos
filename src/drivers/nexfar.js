@@ -508,17 +508,23 @@ function buildSearchQueries(termoBusca) {
     }
     if (parts.length >= 2) {
       queries.push(`${parts[0]} ${parts[1]}`);
-      queries.push(parts[1]);
     }
     return [...new Set(queries)];
   }
+
+  const saltPrefixes = new Set([
+    'CLORIDRATO', 'CLOR', 'MALEATO', 'MAL', 'SULFATO', 'SULF', 'BESILATO',
+    'SUCCINATO', 'DIPROPIONATO', 'FOSFATO', 'ACIDO', 'TARTARATO', 'MESILATO',
+    'HEMIFUMARATO', 'BROMIDRATO', 'PROPIONATO', 'VALERATO', 'ACETATO', 'NITRATO',
+    'DE', 'DA', 'DO', 'GEN', 'GENERICO', 'GENERICA',
+  ]);
 
   const words = norm.split(' ').filter((w) => /^[A-Z]{2,}$/.test(w));
   if (words[0] === 'NEO' && words.length >= 2) {
     return [`NEO ${words[1]}`, words[1]];
   }
-  const firstWord = words[0] || raw.split(/\s+/)[0] || raw;
-  return [firstWord];
+  const mainWord = words.find((w) => w.length >= 4 && !saltPrefixes.has(w)) || words[0] || raw.split(/\s+/)[0] || raw;
+  return [mainWord];
 }
 
 /**
@@ -575,6 +581,14 @@ function extractStrictConstraints(termoBusca) {
     /\b(CARTELA|HOSPITALAR|HOSP)\b/.test(norm) || /\b(50|25)\s*X\s*4\b/.test(norm) || /\bC\s*200\b/.test(norm);
   const isNeolefrinNoite = norm.includes('NEOLEFRIN') && wantNoite;
 
+  // Regra especifica Ciprofloxacino: sempre 500mg c/14 cprs (a menos que peca outra qtd de cprs ou colirio/oftalmico)
+  const isCiproDefault =
+    /\bCIPROFLOXACIN[OA]?\b/.test(norm) &&
+    !/\b(OFT|COLIRIO|GTS|GOTAS|POMADA|OTOLOGIC)\b/.test(norm);
+  if (isCiproDefault && dosageMatches.length === 0) {
+    dosageMatches.push('500');
+  }
+
   // Quantidade de comprimidos/unidades na caixa ou cartela (ex: "C/4", "C/10", "COM 30CP")
   // Evita confundir dosagem como "FLOMICIN 200 CAPS" (200 >= 60 sem C/ ou COM) com tamanho de caixa
   const explicitPack =
@@ -588,7 +602,9 @@ function extractStrictConstraints(termoBusca) {
       ? implicitPack[1]
       : isDecongex && form === 'COMPRIMIDO'
         ? '12'
-        : null;
+        : isCiproDefault
+          ? '14'
+          : null;
 
   return {
     dosages: [...new Set(dosageMatches)],
@@ -619,7 +635,11 @@ function matchesFormConstraint(titleNorm, form) {
       !/\b(GTS|GOTA|GOTAS|XRP|XPE|XAROPE|SOL|SUSP|CREME|POMADA|SACHE)\b/.test(titleNorm);
   }
   if (form === 'GOTAS') {
-    return /\b(GTS|GOTA|GOTAS)\b/.test(titleNorm);
+    return (
+      /\b(GTS|GOTA|GOTAS)\b/.test(titleNorm) ||
+      (/\b(SOL\s*ORAL|SOL|SUSP)\b/.test(titleNorm) && /\b(10|15|20|30)\s*ML\b/.test(titleNorm)) ||
+      (/\b(10|15|20)\s*ML\b/.test(titleNorm) && !/\b(XRP|XPE|XAROPE|AMP|AMPOLA|INJ|SPRAY|CREME|POMADA)\b/.test(titleNorm))
+    );
   }
   if (form === 'XAROPE') {
     return /\b(XRP|XPE|XAROPE|SOL|SUSP|ML|LIQ)\b/.test(titleNorm) &&
@@ -864,7 +884,9 @@ async function inspectYellowOffers(page, cardLocator, chosen, targetQty) {
     const finalPrice = parseBrlNumber(r.finalPriceRaw);
     if (!Number.isFinite(price)) continue;
     if (Number.isFinite(chosen.normalPrice) && price >= chosen.normalPrice) continue;
-    if (r.minQty <= 1 && targetQty >= 1) continue;
+    // Se a quantidade que o cliente pediu JA atinge ou passa o minimo da oferta (ex: pediu 60 e min e 12, ou pediu 12 e min e 12),
+    // o Nexfar ja aplica automatico — NAO precisa perguntar!
+    if (r.minQty <= targetQty) continue;
 
     const existing = byMinQty.get(r.minQty);
     if (!existing || price < existing.price) {
@@ -1199,9 +1221,13 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         ehPrincipioAtivo: Boolean(item.eh_principio_ativo),
         laboratorio: item.laboratorio || '',
       });
+  // Se o catalogo achou 1 EAN unico de 13 digitos, usa o EAN primeiro; senao pesquisa pelo nome principal limpo (ex: "PROPRANOLOL")
+  const exactCatalogEan = catalogHints.find((h) => /^\d{13}$/.test(h));
   const queries = isEanSearch
     ? [rawEan]
-    : [...new Set([...catalogHints, ...buildSearchQueries(item.termo_busca)])];
+    : exactCatalogEan
+      ? [exactCatalogEan, ...buildSearchQueries(item.termo_busca)]
+      : [...new Set([...buildSearchQueries(item.termo_busca), ...catalogHints])];
   const constraints = extractStrictConstraints(item.termo_busca);
 
   let chosen = null;
@@ -1349,16 +1375,18 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         candidates = infOnly;
       }
 
-      // 3. Principio ativo -> SEMPRE generico
+      // 3. Principio ativo -> SEMPRE generico (nunca cai em SIMILAR como FENBIP quando pediu principio ativo!)
       if (item.eh_principio_ativo) {
         const genericsOnly = candidates.filter((c) => c.isGeneric);
         if (genericsOnly.length > 0) {
           candidates = genericsOnly;
         } else {
           const nonSimilars = candidates.filter((c) => !c.isSimilar && !c.title.includes(' - '));
-          if (nonSimilars.length > 0) {
-            candidates = nonSimilars;
+          if (nonSimilars.length === 0) {
+            if (hasNextPage) continue;
+            break;
           }
+          candidates = nonSimilars;
         }
       }
 
@@ -1371,6 +1399,36 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
           break;
         }
         candidates = byLab;
+      }
+
+      // 4b. Trava obrigatoria do nome principal do medicamento:
+      // Evita que o Nexfar devolva um remedio totalmente diferente quando o pedido esta sem estoque
+      // (ex: pediu "PROPIOSOL CREME" sem estoque -> Nexfar sugere "DIPROPIONA BETAMETASONA" e o bot REJEITA!)
+      const termNormAll = normalizeText(item.termo_busca);
+      const isSpecialAlias =
+        isEanSearch ||
+        termNormAll.includes('DIPROSPAN') ||
+        termNormAll.includes('DECONGEX') ||
+        /\b(BRONF|BROMF)\b/.test(termNormAll) ||
+        constraints.isCombo;
+
+      if (!isSpecialAlias) {
+        const skipPrefixes = new Set([
+          'GEN', 'GENERICO', 'CLOR', 'CLORIDRATO', 'MAL', 'MALEATO', 'SULF', 'SULFATO',
+          'ACIDO', 'DIPROPIONATO', 'BESILATO', 'SUCCINATO', 'COLIRIO', 'NEO', 'ENAN', 'DE', 'DA', 'DO',
+        ]);
+        const mainDrugWord = termNormAll
+          .split(' ')
+          .find((w) => w.length >= 4 && !/^\d+$/.test(w) && !skipPrefixes.has(w));
+        if (mainDrugWord) {
+          const requiredPrefix = mainDrugWord.length <= 7 ? mainDrugWord : mainDrugWord.slice(0, 7);
+          const byMainName = candidates.filter((c) => c.titleNorm.includes(requiredPrefix));
+          if (byMainName.length === 0) {
+            if (hasNextPage) continue;
+            break;
+          }
+          candidates = byMainName;
+        }
       }
 
       // 5. Pontuacao + mais barato
@@ -1387,6 +1445,11 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         if (b.hits !== a.hits) return b.hits - a.hits;
         return a.price - b.price;
       });
+
+      if (!scored[0] || (!isSpecialAlias && scored[0].hits === 0)) {
+        if (hasNextPage) continue;
+        break;
+      }
 
       chosen = scored[0];
       break;
@@ -1559,6 +1622,149 @@ export async function executePriceDecision(decision, choice, optionIdx = 0) {
 }
 
 /**
+ * Regras de preferencia GEOLAB quando o pedido NAO especificou outro laboratorio:
+ * - Albendazol (susp, c/1, c/3, c/5) -> GEOLAB generico (fallback: Albel GEOLAB)
+ * - Itraconazol (c/15, c/4) -> GEOLAB generico (fallback: Traxonol GEOLAB)
+ * - Lansoprazol / Lanzoprazol -> SEMPRE Lanzopept C/28 (GEOLAB)
+ * - Fluconazol (c/1, c/2) -> GEOLAB
+ * - Paracetamol 200mg gts 15ml -> GEOLAB
+ * - Ibuprofeno 100mg gts / 50mg gts -> GEOLAB
+ * - Diclofenaco potassico -> GEOLAB generico (fallback: Poltax GEOLAB)
+ * - Diclofenaco sodico -> GEOLAB generico (fallback: Sodix GEOLAB)
+ */
+function getGeolabPreferenceRule(item, order) {
+  if (item.laboratorio || order?.somente_laboratorio) return null;
+  if ((item.ean || '').replace(/\D/g, '').length === 13) return null;
+
+  const norm = normalizeText(item.termo_busca);
+  const raw = item.termo_busca || '';
+  const packMatch = raw.match(/\bC\s*\/\s*(\d{1,2})\b/i) || norm.match(/\b(?:C|COM)\s+(\d{1,2})\b/);
+  const pack = packMatch ? packMatch[1] : '';
+  const isSusp = /\b(SUSP|SUSPENSAO|LIQ|XRP|XPE|10\s*ML)\b/.test(norm);
+  const isGts = /\b(GTS|GOTA|GOTAS)\b/.test(norm);
+
+  // 1. Lansoprazol / Lanzoprazol -> SEMPRE Lanzopept C/28 (GEOLAB)
+  if (/\bLAN[SZ]OPRAZOL\b/.test(norm)) {
+    return {
+      primaryItem: {
+        ...item,
+        termo_busca: 'LANZOPEPT 30MG C/28 CAPS',
+        ean: '7899095200647',
+        laboratorio: 'GEOLAB',
+        eh_principio_ativo: false,
+      },
+      fallbackItem: null,
+    };
+  }
+
+  // 2. Albendazol (susp, c/1, c/3, c/5) -> GEOLAB (fallback: Albel)
+  if (/\bALBENDAZOL\b/.test(norm)) {
+    if (isSusp) {
+      return {
+        primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+        fallbackItem: {
+          ...item,
+          termo_busca: 'ALBEL SUSP C/10ML',
+          ean: '7899095201972',
+          laboratorio: 'GEOLAB',
+          eh_principio_ativo: false,
+        },
+      };
+    }
+    const albelMap = {
+      '1': { termo: 'ALBEL 400MG C/1 CPRS', ean: '7899095201330' },
+      '3': { termo: 'ALBEL 400MG C/3 CPRS', ean: '7899095201354' },
+      '5': { termo: 'ALBEL 400MG C/5 CPRS', ean: '7899095202498' },
+    };
+    if (albelMap[pack]) {
+      return {
+        primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+        fallbackItem: {
+          ...item,
+          termo_busca: albelMap[pack].termo,
+          ean: albelMap[pack].ean,
+          laboratorio: 'GEOLAB',
+          eh_principio_ativo: false,
+        },
+      };
+    }
+  }
+
+  // 3. Itraconazol (c/15, c/4) -> GEOLAB (fallback: Traxonol)
+  if (/\bITRACONAZOL\b/.test(norm)) {
+    const traxMap = {
+      '15': { termo: 'TRAXONOL 100MG C/15 CAPS', ean: '7899095201378' },
+      '4': { termo: 'TRAXONOL 100MG C/4 CAPS', ean: '7899095200296' },
+    };
+    if (traxMap[pack]) {
+      return {
+        primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+        fallbackItem: {
+          ...item,
+          termo_busca: traxMap[pack].termo,
+          ean: traxMap[pack].ean,
+          laboratorio: 'GEOLAB',
+          eh_principio_ativo: false,
+        },
+      };
+    }
+  }
+
+  // 4. Fluconazol (c/1, c/2) -> GEOLAB
+  if (/\bFLUCONAZOL\b/.test(norm) && (pack === '1' || pack === '2')) {
+    return {
+      primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+      fallbackItem: null,
+    };
+  }
+
+  // 5. Paracetamol 200mg gts 15ml -> GEOLAB
+  if (/\bPARACETAMOL\b/.test(norm) && isGts && (/\b200\b/.test(norm) || /\b15\b/.test(norm))) {
+    return {
+      primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+      fallbackItem: null,
+    };
+  }
+
+  // 6. Ibuprofeno 100mg gts / 50mg gts -> GEOLAB
+  if (/\bIBUPROFENO\b/.test(norm) && isGts && (/\b100\b/.test(norm) || /\b50\b/.test(norm))) {
+    return {
+      primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+      fallbackItem: null,
+    };
+  }
+
+  // 7. Diclofenaco potassico -> GEOLAB generico (fallback: Poltax)
+  if (/\bDICLOFENACO\b/.test(norm) && /\bPOTASS/.test(norm)) {
+    return {
+      primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+      fallbackItem: {
+        ...item,
+        termo_busca: 'POLTAX 50MG C/20 CPRS',
+        laboratorio: 'GEOLAB',
+        eh_principio_ativo: false,
+      },
+    };
+  }
+
+  // 8. Diclofenaco sodico -> GEOLAB generico (fallback: Sodix)
+  if (/\bDICLOFENACO\b/.test(norm) && /\bSODIC/.test(norm)) {
+    return {
+      primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
+      fallbackItem: {
+        ...item,
+        termo_busca: 'SODIX 50MG C/20 CPRS',
+        ean: '7899095201187',
+        laboratorio: 'GEOLAB',
+        eh_principio_ativo: false,
+      },
+    };
+  }
+
+  return null;
+}
+
+/**
  * Executa o lancamento completo em modo RASCUNHO no Nexfar (nunca finaliza o pedido).
  */
 export async function submitDraftToNexfar(order, nexfarItems) {
@@ -1574,7 +1780,11 @@ export async function submitDraftToNexfar(order, nexfarItems) {
 
   for (const item of nexfarItems) {
     try {
-      const res = await addItemToNexfarDraft(page, item, filterState);
+      const geoPref = getGeolabPreferenceRule(item, order);
+      let res = await addItemToNexfarDraft(page, geoPref ? geoPref.primaryItem : item, filterState);
+      if (geoPref && !res.ok && !res.decisionNeeded && !res.redirectToMercadoFarma && geoPref.fallbackItem) {
+        res = await addItemToNexfarDraft(page, geoPref.fallbackItem, filterState);
+      }
       if (res.ok) {
         added.push({ item, matchedTitle: res.matchedTitle, lab: res.lab, price: res.price });
       } else if (res.redirectToMercadoFarma) {
@@ -1685,14 +1895,18 @@ export async function modifyCurrentNexfarCart(change) {
 
     const cartCards = await page.evaluate(() => {
       const els = Array.from(document.querySelectorAll('.MuiCardContent-root'));
-      return els.map((el, idx) => {
-        const lines = (el.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
-        return {
-          idx,
-          title: lines[1] || lines[0] || '',
-          fullText: (el.innerText || '').slice(0, 500),
-        };
-      });
+      return els
+        .map((el, idx) => {
+          // Ignora cards de estado vazio ("Quem sabe se voce mudar os filtros?")
+          if (!el.querySelector('input[type="number"]')) return null;
+          const lines = (el.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+          return {
+            idx,
+            title: lines[1] || lines[0] || '',
+            fullText: (el.innerText || '').slice(0, 500),
+          };
+        })
+        .filter(Boolean);
     });
 
     if (cartCards.length === 0) {
@@ -1765,13 +1979,15 @@ export async function modifyCurrentNexfarCart(change) {
       ambiguo: false,
       motivo_duvida: '',
     };
-    const res = await addItemToNexfarDraft(page, itemToAdd, filterState);
+    const res = await addItemToNexfarDraft(page, itemToAdd, filterState, { skipMinQtyPrompt: true });
     if (res.ok) {
       const labLabel = res.lab ? ` [${res.lab}]` : '';
       const priceLabel = res.price != null ? ` (R$ ${res.price.toFixed(2).replace('.', ',')})` : '';
       logs.push(`✅ Adicionado: ${res.matchedTitle}${labLabel} — Qtd: ${itemToAdd.quantidade}${priceLabel}`);
+    } else if (res.redirectToMercadoFarma) {
+      logs.push(`🌐 "${itemToAdd.termo_busca}" e da linha ${res.redirectToMercadoFarma.laboratorio} — deve ser lancado no Mercado Farma.`);
     } else {
-      logs.push(`⚠️ Nao consegui adicionar "${itemToAdd.termo_busca}": ${res.reason}`);
+      logs.push(`⚠️ Nao consegui adicionar "${itemToAdd.termo_busca}": ${res.reason || 'item nao disponivel'}`);
     }
   }
 

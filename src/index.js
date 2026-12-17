@@ -28,6 +28,7 @@ import {
   submitDraftToMercadoFarma,
   confirmAndSendMercadoFarmaOrder,
   executeMercadoFarmaComboDecision,
+  openMercadoFarmaSession,
 } from './drivers/mercadoFarma.js';
 
 validateConfig();
@@ -265,8 +266,10 @@ bot.command('navegador', async (ctx) => {
   await ctx.reply('🌐 Abrindo navegador no seu PC (Nexfar + Mercado Farma)...');
   try {
     await getOrOpenPage(config.nexfarUrl, 'nexfar');
-    await getOrOpenPage(config.mercadoFarmaUrl, 'mercadofarma');
-    await ctx.reply('✅ Navegador aberto! Faca login (e resolva o CAPTCHA no Mercado Farma se pedir).');
+    const { reauthenticated } = await openMercadoFarmaSession();
+    await ctx.reply(reauthenticated
+      ? '✅ Navegador aberto e login de representante refeito no Mercado Farma.'
+      : '✅ Navegador aberto e sessão do Mercado Farma ativa.');
   } catch (err) {
     await ctx.reply(`Erro ao abrir navegador: ${err.message}`);
   }
