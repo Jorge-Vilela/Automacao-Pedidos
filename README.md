@@ -13,10 +13,12 @@ Bot privado no **Telegram** que recebe pedidos de farmácias em qualquer formato
 | **Entrada** | Texto, foto (escrita à mão ou impressa), áudio, Excel/CSV, Word (`.docx`), PDF, TXT e links do Google Docs/Sheets |
 | **Interpretação** | Parser local em JavaScript para texto (instantâneo e sem gastar cota de IA). Gemini só para foto, áudio e PDF |
 | **Separação automática** | **EMS Marcas** e **Multilab** vão para o Mercado Farma; todo o resto vai para o Nexfar |
-| **Busca inteligente** | Catálogo local com **5.963 itens do Nexfar** e **141 EANs** de EMS Marcas/Multilab. Converte abreviações para o nome cadastrado (`naratriptana c/4` → `CLORIDRATO DE NARATRIPTANA 2,5MG C/4`) |
-| **Precisão** | Confere dosagem, quantidade na caixa (`C/4` ≠ `C/16`), forma (CP, GTS, XRP, creme, injetável) e variantes (`D`, `H`, Kids, Noite etc.) |
-| **Menor preço** | Para princípio ativo, escolhe o **genérico mais barato com estoque** |
-| **Promoções** | Lê promoções azuis (Rebaixa, Combo, Flexível) e ofertas amarelas (escalonamento) e **pergunta no Telegram** qual usar |
+| **Busca inteligente** | Catálogo local com **6.235 itens do Nexfar** (com princípios ativos) e **141 EANs** de EMS Marcas/Multilab. Converte abreviações e `gen <similar>` automaticamente |
+| **Precisão** | Confere dosagem, quantidade na caixa (`C/4` ≠ `C/16`), forma (CP, GTS, XRP, creme, injetável), variantes (`D`, `H`, Kids, Noite) e trava o nome principal para nunca trocar o medicamento |
+| **Menor preço & Estoque** | Para princípio ativo, escolhe o **genérico mais barato com estoque** e avisa quando o estoque está baixo (`≤ 5 un`, possível estoque furado) |
+| **Promoções & Ofertas** | Lê promoções azuis (Rebaixa, Combo, Flexível com valor mínimo em R$) e ofertas amarelas (escalonamento) — aplica automático quando a qtd já bate o mínimo e **pergunta no Telegram** quando precisa aumentar |
+| **Consulta `/preco`** | Consulta preços, estoque, ofertas e promoções em tempo real no Nexfar sem mexer no carrinho |
+| **Performance** | Pesquisa direto na barra sem recarregar a página, esperas inteligentes por resposta da API, digitação **em paralelo** (Nexfar + Mercado Farma) e bloqueio de mídia/trackers no modo nuvem |
 | **Importação CSV** | Com `SÓ NEO` / `SÓ EMS` / `SÓ <LAB>`, gera o CSV com EANs e importa em lote no Nexfar |
 | **Segurança** | Só responde ao seu ID do Telegram e **nunca envia pedido sem sua confirmação** |
 
@@ -80,6 +82,7 @@ Regras especiais já embutidas:
 | Comando | Função |
 |---|---|
 | *(qualquer mensagem ou arquivo)* | Analisa como novo pedido |
+| `/preco <item>` | Consulta preço normal, oferta amarela, promoção azul e estoque no Nexfar em tempo real (sem adicionar no carrinho) |
 | `/editar <correção>` | Corrige o último pedido antes de lançar |
 | `/mudar` ou `/trocar <alteração>` | Troca, remove ou adiciona item no carrinho aberto do Nexfar |
 | `/pagamento` ou `/finalizar` | Vai para o pagamento no Nexfar e lista os prazos |
@@ -180,4 +183,4 @@ O bot roda numa VM **Oracle Cloud Always Free** (Ubuntu) com **PM2** e reinício
 
 ## 📄 Licença
 
-Projeto privado de uso pessoal.
+Projeto aberto sob licença MIT — sinta-se à vontade para estudar, adaptar e usar como referência. *(Lembre-se de sempre manter suas credenciais apenas no `.env` local.)*

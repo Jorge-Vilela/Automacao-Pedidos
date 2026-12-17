@@ -34,7 +34,7 @@ nano .env
 ```
 No `nano`, preencha:
 - `TELEGRAM_BOT_TOKEN=...`
-- `ALLOWED_TELEGRAM_USER_ID=1791627541`
+- `ALLOWED_TELEGRAM_USER_ID=<SEU_ID_DO_TELEGRAM>`
 - `GEMINI_API_KEY=...`
 - `HEADLESS=true`
 - `NEXFAR_EMAIL=seu_email_do_nexfar`

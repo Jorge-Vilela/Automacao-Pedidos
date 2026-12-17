@@ -1,6 +1,6 @@
 # Contexto do Projeto — Automacao de Pedidos (@NexfarBot)
 
-Bot privado no Telegram (`@NexfarBot`, travado para o ID `1791627541`) que recebe pedidos de farmacias em **texto, foto ou audio**, extrai os dados com **Gemini API** (`gemini-3.5-flash-lite` / `gemini-3.8-flash` com retry automatico e timeout de 25s) e digita automaticamente via **Playwright** no **Nexfar (MixFarma)** (e preparado para **Mercado Farma** nos itens `EMSMARCAS` / `MULTILAB`).
+Bot privado no Telegram (`@NexfarBot`, travado para o seu ID do Telegram configurado no `.env`) que recebe pedidos de farmacias em **texto, foto ou audio**, extrai os dados com **Gemini API** (`gemini-3.5-flash-lite` / `gemini-3.8-flash` com retry automatico e timeout de 25s) e digita automaticamente via **Playwright** no **Nexfar (MixFarma)** (e preparado para **Mercado Farma** nos itens `EMSMARCAS` / `MULTILAB`).
 
 ## Regras de Negocio Ja Configuradas
 
