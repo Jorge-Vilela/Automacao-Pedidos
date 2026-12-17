@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
-import { getOrOpenPage } from './browser.js';
+import { getBrowserContext, getOrOpenPage } from './browser.js';
 import { lookupClientCnpjInNexfar } from './nexfar.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -75,6 +75,22 @@ function scoreMercadoFarmaCandidate(wantedRaw, candidateRaw) {
     }
   }
 
+  // Quantidade de comprimidos/unidades na caixa (ex: C/30, C/15, C/10) — NAO confundir com dosagem "30mg"!
+  const packMatch =
+    (wantedRaw || '').match(/\bC\s*\/\s*(\d{1,3})\b/i) ||
+    wanted.match(/\bCOM\s+(\d{1,3})\b/) ||
+    wanted.match(/\b(\d{1,3})\s*(?:CPRS|CPR|CP|COMP|COMPRIMIDO|COMPRIMIDOS|CAPS|CAP|CAPSULA|CAPSULAS)\b/);
+  if (packMatch) {
+    const pNum = packMatch[1];
+    const packCandRx = new RegExp(
+      `(?:\\bCOM\\s+${pNum}\\b|\\bC\\s*\\/?\\s*${pNum}\\b|\\b${pNum}\\s*(?:COMPRIMIDO|COMPRIMIDOS|CPRS|CPR|CP|COMP|CAPSULA|CAPSULAS|CAPS|PASTILHA|PASTILHAS|ENVELOPE|ENVELOPES)\\b)`,
+      'i'
+    );
+    if (!packCandRx.test(candidateRaw || '') && !packCandRx.test(candidate)) {
+      return -1;
+    }
+  }
+
   // Numeros (dosagem ou qtd de comprimidos/ml): cada numero pedido precisa existir no candidato
   const wantedNums = wantedWords.filter((w) => /^\d+$/.test(w));
   for (const num of wantedNums) {
@@ -103,36 +119,72 @@ async function acceptCookiesIfVisible(page) {
   }
 }
 
-/**
- * Faz login no Mercado Farma clicando em "Entrar como representante" (sem CAPTCHA).
- */
-async function ensureMercadoFarmaLoggedIn(page) {
-  await page.waitForTimeout(1500);
-  await acceptCookiesIfVisible(page);
+const mercadoFarmaOrigin = new URL(config.mercadoFarmaUrl).origin;
 
-  const repBtn = page.locator('button:has-text("Entrar como representante"), a:has-text("Entrar como representante")').first();
-  if (await repBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-    await repBtn.click();
-    await page.waitForTimeout(2500);
+function isRepresentativeLogin(url) {
+  return url.origin === 'https://keycloak.ncgroup.dev' &&
+    url.pathname.startsWith('/realms/salestech-prd/') &&
+    url.searchParams.get('client_id') === 'bussola-cli' &&
+    url.searchParams.get('redirect_uri') === `${mercadoFarmaOrigin}/keycloak-callback`;
+}
+
+function mercadoFarmaSessionMarker(page) {
+  return page.locator('input[placeholder*="CNPJ"]:visible')
+    .or(page.locator('header, nav').getByText('Sair', { exact: true })).first();
+}
+
+export async function openMercadoFarmaSession() {
+  const context = await getBrowserContext();
+  const loginTab = context.pages().find((tab) => isRepresentativeLogin(new URL(tab.url())));
+  const page = loginTab || await getOrOpenPage(config.mercadoFarmaUrl, 'mercadofarma');
+  if (loginTab && !config.headless) await page.bringToFront();
+
+  const sessionMarker = mercadoFarmaSessionMarker(page);
+  const repButton = page.locator('button:has-text("Entrar como representante"), a:has-text("Entrar como representante")').first();
+  const needsManualLogin = 'Não consegui abrir ou concluir o login de representante. Confira a aba do Mercado Farma no navegador e tente novamente.';
+
+  if (!loginTab) {
+    await acceptCookiesIfVisible(page);
+    await repButton.or(sessionMarker).first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => {
+      throw new Error('Não consegui identificar a tela do Mercado Farma. Abra o portal pelo /navegador e confira a sessão.');
+    });
+    if (await sessionMarker.isVisible()) return { page, reauthenticated: false };
+    if (new URL(page.url()).origin !== mercadoFarmaOrigin) throw new Error(needsManualLogin);
+    await acceptCookiesIfVisible(page);
+    await Promise.all([
+      page.waitForURL((url) => isRepresentativeLogin(url) ||
+        (url.origin === mercadoFarmaOrigin && url.pathname !== '/login'),
+      { timeout: 12000 }),
+      repButton.click({ timeout: 8000 }),
+    ]).catch(() => {
+      throw new Error(needsManualLogin);
+    });
   }
 
-  const passInput = page.locator('input[type="password"]').first();
-  if (await passInput.isVisible({ timeout: 2500 }).catch(() => false)) {
+  if (isRepresentativeLogin(new URL(page.url()))) {
     if (!config.mercadoFarmaUser || !config.mercadoFarmaPassword) {
       throw new Error('Configure MERCADO_FARMA_USER e MERCADO_FARMA_PASSWORD no arquivo .env.');
     }
-
-    const userInput = page
-      .locator('input#username, input[name="username"], input[type="email"], input[type="text"]')
-      .first();
-    await userInput.waitFor({ state: 'visible', timeout: 8000 });
+    const loginForm = page.locator('form').filter({ has: page.locator('input[name="username"]') });
+    const userInput = loginForm.locator('input[name="username"]');
+    await userInput.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {
+      throw new Error(needsManualLogin);
+    });
     await userInput.fill(config.mercadoFarmaUser);
-    await passInput.fill(config.mercadoFarmaPassword);
-
-    const loginBtn = page.locator('button[type="submit"], input[type="submit"], button:has-text("Entrar")').first();
-    await loginBtn.click();
-    await page.waitForTimeout(3500);
+    await loginForm.locator('input[name="password"]').fill(config.mercadoFarmaPassword);
+    await loginForm.locator('button[type="submit"], input[type="submit"]').click({ timeout: 8000 }).catch(() => {
+      throw new Error(needsManualLogin);
+    });
   }
+
+  await page.waitForURL((url) => url.origin === mercadoFarmaOrigin && url.pathname !== '/login',
+    { timeout: 15000 }).catch(() => {
+    throw new Error('O Mercado Farma não confirmou o login. Confira as credenciais de representante ou conclua o login no navegador.');
+  });
+  await sessionMarker.waitFor({ state: 'visible', timeout: 12000 }).catch(() => {
+    throw new Error('O Mercado Farma voltou do login, mas não encontrei a sessão de representante. Confira o navegador antes de tentar novamente.');
+  });
+  return { page, reauthenticated: true };
 }
 
 /**
@@ -644,7 +696,11 @@ async function scanMercadoFarmaCombos(page) {
 /**
  * Adiciona 1 item diretamente dentro de um Combo especifico da Lista de Combos.
  */
-async function addItemInsideCombo(page, comboEntry, qty) {
+/**
+ * Adiciona 1 ou MAIS itens do mesmo Combo de uma unica vez:
+ * preenche a quantidade de TODOS os itens daquele combo antes de clicar em "Adicionar ao pedido".
+ */
+async function addItemsInsideCombo(page, comboIdx, entries) {
   await selectMixfarmaDistributors(page);
 
   const combosBtn = page.locator('button:has-text("Lista de Combos")').first();
@@ -652,39 +708,90 @@ async function addItemInsideCombo(page, comboEntry, qty) {
   await combosBtn.click();
   await page.waitForTimeout(1800);
 
-  const addBtns = page.locator('button:has-text("Adicionar")');
-  await addBtns.nth(comboEntry.comboIdx).click();
-  await page.waitForTimeout(1600);
+  const addBtns = page.locator('[role="dialog"]').last().locator('button:has-text("Adicionar")');
+  await addBtns.nth(comboIdx).click();
+  await page.waitForTimeout(1800);
 
-  const filled = await page.evaluate(
-    ({ prodIdx, quantity }) => {
-      const dialog = document.querySelector('[role="dialog"], .MuiDialog-paper') || document;
-      const inputs = Array.from(dialog.querySelectorAll('input[type="number"], input[type="text"], input:not([type])'))
-        .filter((inp) => !/Buscar|Pesquis/i.test(inp.getAttribute('placeholder') || ''));
-      const inp = inputs[prodIdx];
-      if (!inp) return false;
-      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-      if (nativeSetter) nativeSetter.call(inp, String(quantity));
-      else inp.value = String(quantity);
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-      inp.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    },
-    { prodIdx: comboEntry.prodIdx, quantity: qty }
-  );
+  const activeDialog = page.locator('[role="dialog"], .MuiDialog-paper').last();
+  let anyFilled = false;
 
-  await page.waitForTimeout(800);
+  for (const { comboEntry, qty } of entries) {
+    const targetInputIdx = await activeDialog.evaluate(
+      (dlg, { wantedTitle, fallbackIdx }) => {
+        const norm = (s) =>
+          (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/\s+/g, ' ').trim();
+        const inputs = Array.from(dlg.querySelectorAll('input[type="number"], input[type="text"], input:not([type])')).filter(
+          (inp) => !/Buscar|Pesquis/i.test(inp.getAttribute('placeholder') || '')
+        );
+        if (!inputs.length) return -1;
 
-  const addOrderBtn = page.locator('button:has-text("Adicionar ao pedido")').first();
-  if (filled && (await addOrderBtn.isVisible({ timeout: 3000 }).catch(() => false)) && (await addOrderBtn.isEnabled().catch(() => false))) {
+        const tNorm = norm(wantedTitle);
+        if (tNorm) {
+          for (let i = 0; i < inputs.length; i++) {
+            let row = inputs[i].parentElement;
+            for (let d = 0; d < 8 && row && row !== dlg; d++) {
+              const txt = norm(row.innerText || '');
+              if (txt.includes(tNorm) && row.querySelectorAll('input').length === 1) {
+                return i;
+              }
+              if (row.querySelectorAll('input').length > 1) break;
+              row = row.parentElement;
+            }
+          }
+        }
+        return fallbackIdx < inputs.length ? fallbackIdx : 0;
+      },
+      { wantedTitle: comboEntry.title || '', fallbackIdx: comboEntry.prodIdx ?? 0 }
+    );
+
+    if (targetInputIdx < 0) continue;
+
+    const qtyInput = activeDialog
+      .locator('input[type="number"], input[type="text"], input:not([type])')
+      .nth(targetInputIdx);
+
+    await qtyInput.scrollIntoViewIfNeeded();
+    await qtyInput.click();
+    await qtyInput.fill('');
+    await qtyInput.fill(String(qty));
+    await qtyInput.press('Enter').catch(() => {});
+    await qtyInput.blur().catch(() => {});
+    await page.waitForTimeout(500);
+
+    // Fallback clicando no "+" se o campo continuou em 0
+    const curVal = await qtyInput.inputValue().catch(() => '0');
+    if (Number.parseInt(curVal || '0', 10) !== qty) {
+      await qtyInput.evaluate((inp, targetQty) => {
+        const plusBtn = Array.from(inp.parentElement?.querySelectorAll('button') || []).find(
+          (b) => (b.innerText || '').trim() === '+'
+        );
+        if (plusBtn) {
+          for (let k = 0; k < targetQty; k++) plusBtn.click();
+        }
+      }, qty);
+      await page.waitForTimeout(500);
+    }
+
+    anyFilled = true;
+  }
+
+  await page.waitForTimeout(600);
+
+  const addOrderBtn = activeDialog.locator('button:has-text("Adicionar ao pedido")').last();
+  if (anyFilled && (await addOrderBtn.isVisible({ timeout: 3000 }).catch(() => false)) && (await addOrderBtn.isEnabled().catch(() => false))) {
+    await addOrderBtn.scrollIntoViewIfNeeded();
     await addOrderBtn.click();
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(1800);
     await closeMercadoFarmaModal(page);
     return true;
   }
 
   await closeMercadoFarmaModal(page);
   return false;
+}
+
+async function addItemInsideCombo(page, comboEntry, qty) {
+  return addItemsInsideCombo(page, comboEntry.comboIdx, [{ comboEntry, qty }]);
 }
 
 const dailyComboCache = { date: '', entries: [] };
@@ -701,8 +808,7 @@ export async function submitDraftToMercadoFarma(order, mfItems) {
     );
   }
 
-  const page = await getOrOpenPage(config.mercadoFarmaUrl, 'mercadofarma');
-  await ensureMercadoFarmaLoggedIn(page);
+  const { page } = await openMercadoFarmaSession();
   await selectStoreInMercadoFarma(page, cnpjInfo, order.razao_social);
   await acceptCookiesIfVisible(page);
   await selectMixfarmaDistributors(page);
@@ -736,6 +842,7 @@ export async function submitDraftToMercadoFarma(order, mfItems) {
   const pending = [];
   const comboDecisions = [];
   const remainingItems = [];
+  const readyCombosByIdx = new Map();
 
   for (const item of mfItems) {
     if (item.ambiguo || !item.quantidade || item.quantidade <= 0) {
@@ -754,17 +861,12 @@ export async function submitDraftToMercadoFarma(order, mfItems) {
     const bestCombo = matchingCombos[0];
     if (bestCombo) {
       if (item.quantidade >= bestCombo.minQty) {
-        // Ja atinge quantidade minima do combo -> lanca direto no combo!
-        const ok = await addItemInsideCombo(page, bestCombo, item.quantidade);
-        if (ok) {
-          added.push({
-            item,
-            matchedTitle: `${bestCombo.title} (COMBO: ${bestCombo.comboName})`,
-            price: bestCombo.price,
-            distributor: 'Mixfarma - AL',
-          });
-          continue;
+        // Agrupa todos os itens que pertencem ao MESMO combo para preencher todos antes de clicar em "Adicionar ao pedido"
+        if (!readyCombosByIdx.has(bestCombo.comboIdx)) {
+          readyCombosByIdx.set(bestCombo.comboIdx, []);
         }
+        readyCombosByIdx.get(bestCombo.comboIdx).push({ item, comboEntry: bestCombo, qty: item.quantidade });
+        continue;
       } else {
         // Quantidade menor que o minimo do combo -> pergunta no Telegram!
         comboDecisions.push({
@@ -778,6 +880,25 @@ export async function submitDraftToMercadoFarma(order, mfItems) {
     }
 
     remainingItems.push(item);
+  }
+
+  // Lanca cada combo agrupado (preenchendo TODOS os itens daquele combo de uma vez!)
+  for (const [comboIdx, group] of readyCombosByIdx.entries()) {
+    const ok = await addItemsInsideCombo(page, comboIdx, group);
+    if (ok) {
+      for (const g of group) {
+        added.push({
+          item: g.item,
+          matchedTitle: `${g.comboEntry.title} (COMBO: ${g.comboEntry.comboName})`,
+          price: g.comboEntry.price,
+          distributor: 'Mixfarma - AL',
+        });
+      }
+    } else {
+      for (const g of group) {
+        remainingItems.push(g.item);
+      }
+    }
   }
 
   const emsItems = remainingItems.filter((i) => /EMS/i.test(i.laboratorio || ''));
@@ -871,8 +992,10 @@ export async function submitDraftToMercadoFarma(order, mfItems) {
  * - "normal": fecha no X e lanca pelo Catalogo A-Z / A a Z no preco normal.
  */
 export async function executeMercadoFarmaComboDecision(decision, choice) {
-  const page = await getOrOpenPage(config.mercadoFarmaUrl, 'mercadofarma');
-  await ensureMercadoFarmaLoggedIn(page);
+  const { page, reauthenticated } = await openMercadoFarmaSession();
+  if (reauthenticated || new URL(page.url()).pathname === '/selecionar-loja') {
+    throw new Error('Entrei novamente no Mercado Farma. Abra o pedido de novo para conferir a loja e aplicar a escolha do combo.');
+  }
 
   if (choice === 'combo') {
     const qty = decision.comboEntry.minQty;
@@ -915,7 +1038,10 @@ export async function executeMercadoFarmaComboDecision(decision, choice) {
  * Clica em "Enviar pedido", marca "O pedido nao tem ordem de compra" (se aparecer) e confirma o envio.
  */
 export async function confirmAndSendMercadoFarmaOrder() {
-  const page = await getOrOpenPage(config.mercadoFarmaUrl, 'mercadofarma');
+  const { page, reauthenticated } = await openMercadoFarmaSession();
+  if (reauthenticated || new URL(page.url()).pathname === '/selecionar-loja') {
+    throw new Error('Entrei novamente no Mercado Farma. Confira a loja e o carrinho e abra o pedido de novo antes de confirmar o envio.');
+  }
 
   let openSendBtn = page.locator('button:has-text("Enviar pedido")').first();
   if (!(await openSendBtn.isVisible({ timeout: 2000 }).catch(() => false))) {
