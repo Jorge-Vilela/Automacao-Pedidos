@@ -84,10 +84,10 @@ async function main() {
   console.log('Headers capturados! Buscando pagina 1...');
 
   const origin = new URL(config.nexfarUrl).origin;
-  const pageSize = 200;
+  const pageSize = 100;
 
   async function fetchPage(pageNum) {
-    const url = `${origin}/api/product/search/v2?advanced=false&page=${pageNum}&size=${pageSize}&sort=topProducts&order=DESC&groupAvailable=false`;
+    const url = `${origin}/api/product/search/v2?advanced=false&page=${pageNum}&size=${pageSize}&sort=name&order=ASC&groupAvailable=false`;
     const res = await fetch(url, {
       headers: {
         ...capturedHeaders,
@@ -124,17 +124,20 @@ async function main() {
     console.log('Amostra produto 1:', JSON.stringify(firstList[0]).slice(0, 700));
   }
 
+  const totalCount = Number(first?.result?.count) || 0;
+  const totalPages = totalCount > 0 ? Math.ceil(totalCount / pageSize) : 250;
+  console.log(`Total reportado pelo Nexfar: ${totalCount} (${totalPages} paginas de ${pageSize})`);
+
   const allRaw = [...firstList];
   let pageNum = 2;
-  while (firstList.length > 0 && pageNum <= 250) {
+  while (firstList.length > 0 && pageNum <= totalPages + 2) {
     const body = await fetchPage(pageNum);
     const list = extractList(body);
     if (!list.length) break;
     allRaw.push(...list);
     if (pageNum % 10 === 0) {
-      console.log(`Pagina ${pageNum} coletada... total ate agora: ${allRaw.length}`);
+      console.log(`Pagina ${pageNum}/${totalPages} coletada... total ate agora: ${allRaw.length}`);
     }
-    if (list.length < pageSize) break;
     pageNum++;
   }
 
@@ -150,9 +153,17 @@ async function main() {
     const categoria = String(
       p.category?.name || p.categoryName || p.category || (Array.isArray(p.categories) ? p.categories.map((c) => c?.name || c).filter(Boolean).join(', ') : '') || ''
     ).trim();
-    const principio = String(
-      p.activePrinciple?.name || p.activePrinciple || p.activeIngredient || p.molecule || ''
+    const rawPrinciple = String(
+      p.principle?.name || p.principle || p.activePrinciple?.name || p.activePrinciple || p.activeIngredient || p.molecule || ''
     ).trim();
+    const isGenericCat = norm(categoria).includes('GENERICO');
+    let principio = rawPrinciple && !/^DIVERSAS$/i.test(rawPrinciple) ? rawPrinciple : '';
+    if (!principio && !isGenericCat && nome.includes(' - ')) {
+      const after = nome.split(' - ').slice(1).join(' - ').trim();
+      if (after && after.length >= 3 && !/^(NOVARTIS|SANDOZ|EMS|NEO QUIMICA|MEDLEY|ACHE|EUROFARMA|TEUTO|GEOLAB)$/i.test(after)) {
+        principio = after;
+      }
+    }
 
     const dedupKey = ean || codigo || norm(nome);
     if (!byKey.has(dedupKey)) {

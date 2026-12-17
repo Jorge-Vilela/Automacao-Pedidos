@@ -54,7 +54,11 @@ export function resolveFromNexfarCatalog(termoBusca, { ehPrincipioAtivo = false,
     }
   }
   const packMatch = termoBusca.match(/\bC\s*\/\s*(\d{1,3})\b/i) || qNorm.match(/\b(?:C|COM)\s+(\d{1,3})\b/);
-  const packNum = packMatch ? packMatch[1] : null;
+  let packNum = packMatch ? packMatch[1] : null;
+  if (/\bCIPROFLOXACIN[OA]?\b/.test(qNorm) && !/\b(OFT|COLIRIO|GTS|GOTAS|POMADA|OTOLOGIC)\b/.test(qNorm)) {
+    if (dosageNums.length === 0) dosageNums.push('500');
+    if (!packNum) packNum = '14';
+  }
   const labNorm = norm(laboratorio);
 
   const wantGts = /\b(GTS|GOTA|GOTAS)\b/.test(qNorm);
@@ -84,7 +88,12 @@ export function resolveFromNexfarCatalog(termoBusca, { ehPrincipioAtivo = false,
       const packRx = new RegExp(`(?:\\bC\\s+${packNum}\\b|\\bCOM\\s+${packNum}\\b|\\b${packNum}\\s*(?:CPRS|CPR|CP|COMP|CAP|CAPS)\\b)`);
       if (!packRx.test(titleNorm)) return false;
     }
-    if (wantGts && !/\b(GTS|GOTA|GOTAS)\b/.test(titleNorm)) return false;
+    if (
+      wantGts &&
+      !/\b(GTS|GOTA|GOTAS)\b/.test(titleNorm) &&
+      !(/\b(SOL\s*ORAL|SOL|SUSP)\b/.test(titleNorm) && /\b(10|15|20|30)\s*ML\b/.test(titleNorm)) &&
+      !(/\b(10|15|20)\s*ML\b/.test(titleNorm) && !/\b(XRP|XPE|XAROPE|AMP|AMPOLA|INJ|SPRAY|CREME|POMADA)\b/.test(titleNorm))
+    ) return false;
     if (wantXrp && !/\b(XRP|XPE|XAROPE|SOL|SUSP|ML|LIQ)\b/.test(titleNorm)) return false;
     if (wantCp && (!/\b(CPRS|CPR|COMP|CAP|CAPS|DRG)\b/.test(titleNorm) || /\b(GTS|GOTAS|XRP|XPE|CREME)\b/.test(titleNorm))) return false;
     if (wantCreme && !/\b(CREME|CR|POMADA|POM|GEL)\b/.test(titleNorm)) return false;
@@ -96,7 +105,13 @@ export function resolveFromNexfarCatalog(termoBusca, { ehPrincipioAtivo = false,
 
   if (ehPrincipioAtivo) {
     const gen = candidates.filter((c) => norm(c.categoria).includes('GENERICO'));
-    if (gen.length) candidates = gen;
+    if (gen.length) {
+      candidates = gen;
+    } else {
+      // Controlados genericos (ex: DESVENLAFAXINA) nao tem " - " no titulo, diferente de marcas (ex: "AFAX ... - SUCCINATO DE DESVENLAFAXINA")
+      const nonBrand = candidates.filter((c) => !norm(c.categoria).includes('SIMILAR') && !c.nome.includes(' - '));
+      if (nonBrand.length) candidates = nonBrand;
+    }
   }
 
   if (labNorm) {
@@ -209,4 +224,58 @@ export function resolveExactEanForLab(termoBusca, laboratorio, { ehPrincipioAtiv
     nome: candidates[0].nome,
     lab: candidates[0].lab,
   };
+}
+
+/**
+ * Verifica no catalogo completo do Nexfar (5.963 itens) se o primeiro nome do item
+ * e uma MARCA/SIMILAR (ex: RENALAPRIL, BELFAREN, IBUFLEX, FLOXICAM, CORTICORTEN)
+ * em vez de um principio ativo generico.
+ */
+export function isBrandOrSimilarInNexfar(termoBusca) {
+  const items = getCatalogItems();
+  if (!items.length || !termoBusca) return false;
+
+  const qNorm = norm(termoBusca);
+  const firstWord = qNorm.split(' ').find((w) => w.length >= 3 && !/^\d+$/.test(w));
+  if (!firstWord || ['GEN', 'GENERICO', 'CLOR', 'CLORIDRATO', 'MALEATO', 'MAL', 'SULFATO', 'ACIDO', 'ENAN', 'DIPROPIONATO'].includes(firstWord)) {
+    return false;
+  }
+
+  const startsWithWord = items.filter((it) => {
+    const t = norm(it.nome);
+    return t === firstWord || t.startsWith(`${firstWord} `);
+  });
+  if (!startsWithWord.length) return false;
+
+  const hasAnyGenericOrGenericControlled = startsWithWord.some((it) => {
+    const cat = norm(it.categoria);
+    if (cat.includes('GENERICO')) return true;
+    // Controlados genericos (ex: DESVENLAFAXINA, SERTRALINA, AMITRIPTILINA) vem como CONTROLADO sem " - " no nome
+    if (cat.includes('CONTROLADO') && !it.nome.includes(' - ')) return true;
+    return false;
+  });
+  return !hasAnyGenericOrGenericControlled;
+}
+
+/**
+ * Dado o nome de um Similar/Marca (ex: "PROPIOSOL", "RENALAPRIL", "TENSALIV"),
+ * consulta os 1.984 similares com principio ativo no catalogo do Nexfar e retorna
+ * o principio ativo correspondente (ex: "PROP CLOBETASOL", "MALEATO DE ENALAPRIL", "BESILATO ANLODIPINO").
+ */
+export function getActiveIngredientForSimilar(termoBusca) {
+  const items = getCatalogItems();
+  if (!items.length || !termoBusca) return '';
+
+  const qNorm = norm(termoBusca);
+  const skip = new Set(['GEN', 'GENERICO', 'GENERICA', 'DO', 'DA', 'DE']);
+  const brandWord = qNorm.split(' ').find((w) => w.length >= 3 && !/^\d+$/.test(w) && !skip.has(w));
+  if (!brandWord) return '';
+
+  const match = items.find((it) => {
+    if (!it.principio) return false;
+    const t = norm(it.nome);
+    return t === brandWord || t.startsWith(`${brandWord} `);
+  });
+
+  return match ? match.principio : '';
 }
