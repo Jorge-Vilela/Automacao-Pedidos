@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { config } from '../config.js';
 import { findByEan, findExactEanForMercadoFarmaTerm } from '../data/eanCatalog.js';
+import { isBrandOrSimilarInNexfar, getActiveIngredientForSimilar } from '../data/nexfarCatalogIndex.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MF_CATALOG_PATH = path.resolve(__dirname, '../data/mercadoFarmaCatalog.json');
@@ -203,13 +204,18 @@ const KNOWN_BRANDS = [
   ...MULTILAB_BRANDS,
   'NEOLEFRIN', 'FLOMICIN', 'HISTAMIN', 'DORMEC', 'TANDENE', 'FLAVONID', 'GRIPNEW',
   'NEOGERMINA', 'NEOTOSS', 'DORONA', 'NEO FOLICO', 'COLIRIO NEO', 'ACCU FRESH', 'NEO FRESH',
-  'REPOFLOR', 'CONFIRA', 'FERRONIL', 'SCAFLOGIN', 'NEXFLEN', 'TORSILAX',
+  'REPOFLOR', 'CONFIRA', 'FERRONIL', 'SCAFLOGIN', 'NEXFLEN', 'TORSILAX', 'CORTICORTEN', 'DIPROSPAN',
 ];
 
 const LAB_HINTS = [
   ['EMSMARCAS', /\b(EMS\s*MARCAS|EMSMARCAS)\b/i],
   ['MULTILAB', /\bMULTILAB\b/i],
   ['NEO QUIMICA', /\b(NEO\s*QUIMICA|NEO)\b/i],
+  ['ACHE', /\bACHE\b/i],
+  ['EMS', /\bEMS\b/i],
+  ['CIFARMA', /\bCIFARMA\b/i],
+  ['GERMED', /\bGERMED\b/i],
+  ['VITAMEDIC', /\bVITAMEDIC\b/i],
   ['GEOLAB', /\bGEOLAB\b/i],
   ['SANDOZ', /\bSANDOZ\b/i],
   ['MEDLEY', /\bMEDLEY\b/i],
@@ -310,12 +316,17 @@ export function parseTextOrderLocally(rawText) {
     let quantidade = 0;
     let body = seg;
 
+    // 0. Quantidade entre parenteses: "Neomicina+bacitracina (6) pharlab" ou "Tiabendazol pom (4)"
+    const parenQty = body.match(/\(\s*(\d{1,4})\s*(?:cx|caixas|un|unidades)?\s*\)/i);
     // 1. Quantidade no inicio: "60 nistatina + oxido" ou "60-hctz 25mg NEO" ou "04- Ferronil comp"
     const startQty = body.match(/^(\d{1,4})(?:\s*[-–]\s*|\s+)(.+)$/);
     // 2. Quantidade no fim: "Losartana 50mg neo 60" ou "Gripnew com 20 - 6"
     const endQty = body.match(/^(.+?)(?:\s*[-–]\s*|\s+)(\d{1,4})(?:\s*(?:cx|caixas|un|unidades))?$/i);
 
-    if (startQty) {
+    if (parenQty) {
+      quantidade = Number.parseInt(parenQty[1], 10);
+      body = body.replace(parenQty[0], ' ').replace(/\s+/g, ' ').trim();
+    } else if (startQty) {
       quantidade = Number.parseInt(startQty[1], 10);
       body = startQty[2].trim();
     } else if (endQty) {
@@ -325,9 +336,11 @@ export function parseTextOrderLocally(rawText) {
 
     if (!body) continue;
 
-    // Expansoes de abreviacoes comuns de farmacia
+    // Expansoes de abreviacoes e grafias comuns de farmacia
     body = body
       .replace(/\bhctz\b/gi, 'HIDROCLOROTIAZIDA')
+      .replace(/\bhidrocloratiazida\b/gi, 'HIDROCLOROTIAZIDA')
+      .replace(/\bpropanolol\b/gi, 'PROPRANOLOL')
       .replace(/\bclavulonato\b/gi, 'CLAVULANATO');
 
     const bodyNoAccents = body.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -366,8 +379,28 @@ export function parseTextOrderLocally(rawText) {
       : upperBody.replace(/\b(CAIXAS|CAIXA|CX|UNIDADES|UN)\b/g, ' ').replace(/\s+/g, ' ').trim();
     if (/GENERICA?\s+DIPROSPAN/i.test(upperBody)) {
       termoBusca = 'DIPROSPAN';
+    } else if (/(?:GEN(?:ERICO)?\s+(?:DO\s+)?EXPEC|EXPEC\s+GEN(?:ERICO)?|OXOMEMAZ|CLOR\s+DE\s+OXOME)/i.test(upperBody)) {
+      termoBusca = 'CLOR DE OXOME+IOD DE POT+BENZ DE SOD+GUAIFENESINA';
+      ean = '7896004796352';
     } else if (/LOPERAMIDA\s+CARTELA/i.test(upperBody)) {
       termoBusca = 'LOPERAMIDA CARTELA 50X4';
+    } else if (/RESFEGRIPE\s+ENVELOP/i.test(upperBody)) {
+      termoBusca = 'RESFEGRIPE 200 CAPSULAS';
+      ean = '7896472520213';
+    } else if (/\bDORMEC\b/i.test(upperBody) && !/\b500\b/.test(upperBody)) {
+      termoBusca = 'DORMEC INF C/200 CPRS';
+      ean = '7898179710065';
+    } else if (/\bIBUFLEX\b/i.test(upperBody) && /\bC\s*\/\s*4\b/i.test(upperBody)) {
+      termoBusca = 'IBUFLEX 400MG C/40 CAPS';
+      ean = '7896004747507';
+    } else if (/^\s*(?:GEN(?:ERIC[OA])?\s+(?:D[OA]\s+)?)/i.test(upperBody) && !/\bDECONGEX\b/i.test(upperBody)) {
+      // Se pediu "gen <similar>" / "generico do <similar>", consulta o principio ativo do similar no catalogo!
+      const withoutGen = upperBody.replace(/^\s*GEN(?:ERIC[OA])?\s+(?:D[OA]\s+)?/i, '').trim();
+      const activeIng = getActiveIngredientForSimilar(withoutGen);
+      if (activeIng) {
+        const restDetails = withoutGen.replace(/^[A-ZÀ-ÿ]+/, '').trim();
+        termoBusca = `${activeIng}${restDetails ? ` ${restDetails}` : ''}`.toUpperCase();
+      }
     }
 
     // Se for Mercado Farma sem EAN explicito, tenta resolver o EAN exato da planilha oficial
@@ -379,7 +412,10 @@ export function parseTextOrderLocally(rawText) {
       laboratorio = onlyLab;
     }
 
-    const isKnownBrand = Boolean(ean) || KNOWN_BRANDS.some((b) => upperBody.includes(b));
+    const isKnownBrand =
+      Boolean(ean) ||
+      KNOWN_BRANDS.some((b) => upperBody.includes(b)) ||
+      isBrandOrSimilarInNexfar(termoBusca);
     const ehPrincipioAtivo = !isKnownBrand || /GENERICA?\s+DIPROSPAN/i.test(upperBody);
 
     itens.push({
