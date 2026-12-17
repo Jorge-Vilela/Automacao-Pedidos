@@ -799,9 +799,9 @@ const dailyComboCache = { date: '', entries: [] };
 /**
  * Executa o lancamento em RASCUNHO no Mercado Farma (verificando Lista de Combos apenas para EMS MARCAS + MULTILAB).
  */
-export async function submitDraftToMercadoFarma(order, mfItems) {
-  // SEMPRE busca o CNPJ completo do cliente no Nexfar antes de abrir o Mercado Farma
-  const cnpjInfo = await lookupClientCnpjInNexfar(order);
+export async function submitDraftToMercadoFarma(order, mfItems, preloadedCnpjInfo = null) {
+  // SEMPRE busca o CNPJ completo do cliente no Nexfar antes de abrir o Mercado Farma (ou usa o ja resolvido em paralelo)
+  const cnpjInfo = preloadedCnpjInfo?.cnpj ? preloadedCnpjInfo : await lookupClientCnpjInNexfar(order);
   if (!cnpjInfo?.cnpj) {
     throw new Error(
       `Nao encontrei o CNPJ do cliente "${order.razao_social || ''} ${order.cnpj || ''}" no Nexfar. Verifique o nome/final do CNPJ e tente novamente.`

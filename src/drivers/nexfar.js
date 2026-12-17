@@ -655,70 +655,105 @@ function matchesFormConstraint(titleNorm, form) {
 }
 
 async function ensureCatalogFiltersActive(page) {
-  // Garante "ESTOQUE DISPONIVEL" marcado na lateral direita
-  try {
-    const clickedStock = await page.evaluate(() => {
-      const labels = Array.from(document.querySelectorAll('label, span, div'));
-      const stockEl = labels.find((el) => {
-        const t = (el.innerText || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().trim();
-        return t === 'ESTOQUE DISPONIVEL';
-      });
-      if (!stockEl) return false;
+  // Checagem instantanea em 1 chamada (evita gastar segundos esperando dropdowns que ja estao certos!)
+  const status = await page.evaluate(() => {
+    const labels = Array.from(document.querySelectorAll('label, span, div'));
+    const stockEl = labels.find((el) => {
+      const t = (el.innerText || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().trim();
+      return t === 'ESTOQUE DISPONIVEL';
+    });
+    let clickedStock = false;
+    if (stockEl) {
       const container = stockEl.closest('label') || stockEl.parentElement;
       const cb = container?.querySelector('input[type="checkbox"]');
       if (cb && !cb.checked) {
         (stockEl.closest('label') || cb).click();
-        return true;
-      }
-      return false;
-    });
-    if (clickedStock) await page.waitForTimeout(1000);
-  } catch {}
-
-  // Garante "Melhor Condicao" em Ordenar por
-  try {
-    const sortSelect = page.locator('.search-option-sort [role="combobox"], .search-option-sort [role="button"], .search-option-sort .MuiSelect-select').first();
-    if (await sortSelect.isVisible({ timeout: 1200 }).catch(() => false)) {
-      const currentText = (await sortSelect.innerText()).trim();
-      if (!/Melhor Condi/i.test(currentText)) {
-        await sortSelect.click();
-        const bestCondOption = page.locator('li[role="option"]:has-text("Melhor Condição"), li[role="option"]:has-text("Melhor Condicao")').first();
-        if (await bestCondOption.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await bestCondOption.click();
-          await page.waitForTimeout(900);
-        }
+        clickedStock = true;
       }
     }
-  } catch {}
+    const sortText = (document.querySelector('.search-option-sort .MuiSelect-select, .search-option-sort [role="combobox"]')?.innerText || '').trim();
+    const sizeText = (
+      Array.from(document.querySelectorAll('.search-option-item')).find((el) => /Exibi/i.test(el.innerText || ''))
+        ?.querySelector('.MuiSelect-select, [role="combobox"]')?.innerText || ''
+    ).trim();
 
-  // Garante "36" em Exibicao
-  try {
-    const sizeSelect = page.locator('.search-option-item:has-text("Exibição") [role="combobox"], .search-option-item:has-text("Exibição") .MuiSelect-select').first();
-    if (await sizeSelect.isVisible({ timeout: 1200 }).catch(() => false)) {
-      const currentSize = (await sizeSelect.innerText()).trim();
-      if (currentSize !== '36') {
-        await sizeSelect.click();
-        const opt36 = page.locator('li[role="option"]:has-text("36")').first();
-        if (await opt36.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await opt36.click();
-          await page.waitForTimeout(800);
-        }
+    return {
+      clickedStock,
+      needSort: Boolean(sortText && !/Melhor Condi/i.test(sortText)),
+      needSize: Boolean(sizeText && sizeText !== '36'),
+    };
+  });
+
+  if (status.clickedStock) {
+    await page.waitForTimeout(700);
+  }
+
+  if (status.needSort) {
+    try {
+      const sortSelect = page.locator('.search-option-sort [role="combobox"], .search-option-sort [role="button"], .search-option-sort .MuiSelect-select').first();
+      await sortSelect.click();
+      const bestCondOption = page.locator('li[role="option"]:has-text("Melhor Condição"), li[role="option"]:has-text("Melhor Condicao")').first();
+      if (await bestCondOption.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await bestCondOption.click();
+        await page.waitForTimeout(600);
       }
-    }
-  } catch {}
+    } catch {}
+  }
+
+  if (status.needSize) {
+    try {
+      const sizeSelect = page.locator('.search-option-item:has-text("Exibição") [role="combobox"], .search-option-item:has-text("Exibição") .MuiSelect-select').first();
+      await sizeSelect.click();
+      const opt36 = page.locator('li[role="option"]:has-text("36")').first();
+      if (await opt36.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await opt36.click();
+        await page.waitForTimeout(600);
+      }
+    } catch {}
+  }
 }
 
 async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
   if (pageNum === 1) {
-    const origin = getBaseOrigin();
-    const productUrl = `${origin}/#/seller/product?search=${buildSearchParam(searchQuery, true, { ...filterState, page: 1 })}`;
-    await page.goto(productUrl, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(2000);
+    let searchedInPlace = false;
+
+    // Otimizacao #1: se ja esta na tela de produtos, pesquisa direto na barra sem recarregar a pagina inteira!
+    if (page.url().includes('#/seller/product')) {
+      const topSearchInput = page.locator('input[placeholder="Pesquisar"]').first();
+      if (await topSearchInput.isVisible({ timeout: 800 }).catch(() => false)) {
+        const respPromise = page
+          .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4000 })
+          .catch(() => null);
+        await topSearchInput.click();
+        await topSearchInput.fill('');
+        await topSearchInput.fill(searchQuery);
+        await topSearchInput.press('Enter');
+        const searchBtn = page.locator('button:has-text("PESQUISAR")').first();
+        if (await searchBtn.isVisible({ timeout: 600 }).catch(() => false)) {
+          await searchBtn.click().catch(() => {});
+        }
+        await respPromise;
+        await page.waitForTimeout(350);
+        searchedInPlace = true;
+      }
+    }
+
+    if (!searchedInPlace) {
+      const origin = getBaseOrigin();
+      const productUrl = `${origin}/#/seller/product?search=${buildSearchParam(searchQuery, true, { ...filterState, page: 1 })}`;
+      const respPromise = page
+        .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4500 })
+        .catch(() => null);
+      await page.goto(productUrl, { waitUntil: 'domcontentloaded' });
+      await respPromise;
+      await page.waitForTimeout(400);
+    }
+
     await ensureCatalogFiltersActive(page);
   } else {
     // Rola ate o final da pagina e clica no botao da proxima pagina (paginacao real do Nexfar)
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(350);
 
     const pageNumBtn = page
       .locator(`.MuiPagination-root button:has-text("${pageNum}"), nav[aria-label*="pagination" i] button:has-text("${pageNum}")`)
@@ -727,22 +762,24 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
       .locator('button[aria-label="Go to next page"], button[aria-label*="próxima" i], button[aria-label*="proxima" i], .MuiPagination-root button[aria-label*="next" i]')
       .first();
 
-    if (await pageNumBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    const respPromise = page
+      .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4000 })
+      .catch(() => null);
+
+    if (await pageNumBtn.isVisible({ timeout: 1200 }).catch(() => false)) {
       await pageNumBtn.scrollIntoViewIfNeeded();
       await pageNumBtn.click();
-      await page.waitForTimeout(2200);
-    } else if (await nextBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await respPromise;
+      await page.waitForTimeout(400);
+    } else if (await nextBtn.isVisible({ timeout: 1200 }).catch(() => false)) {
       await nextBtn.scrollIntoViewIfNeeded();
       await nextBtn.click();
-      await page.waitForTimeout(2200);
+      await respPromise;
+      await page.waitForTimeout(400);
     } else {
       return { cards: [], hasNextPage: false };
     }
   }
-
-  // Rola rapidamente ate embaixo para verificar se ha proxima pagina na barra de paginacao
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(300);
 
   return page.evaluate((currentPage) => {
     const els = Array.from(document.querySelectorAll('.MuiCardContent-root'));
@@ -1093,12 +1130,14 @@ async function inspectOrBuyInBluePromo(
         const hits = tokens.filter((t) => upper.includes(t)).length;
         if (!best || hits > best.hits) {
           const minMatch = text.match(/Qtd\s*M[ií]nima\s*(\d+)\s*un/i);
+          const baseMatch = text.match(/R\$\s*([\d.]+,\d{2})/i);
           const finalMatch = text.match(/Final:\s*R\$\s*([\d.]+,\d{2})/i);
-          const priceMatch = finalMatch || text.match(/R\$\s*([\d.]+,\d{2})/i);
+          const priceMatch = finalMatch || baseMatch;
           best = {
             inpIdx: i,
             hits,
             minQty: minMatch ? Number.parseInt(minMatch[1], 10) : 1,
+            basePriceRaw: baseMatch ? baseMatch[1] : '',
             priceRaw: priceMatch ? priceMatch[1] : '',
           };
         }
@@ -1119,7 +1158,17 @@ async function inspectOrBuyInBluePromo(
     }
 
     const promoPrice = parseBrlNumber(promoCard.priceRaw) || tablePrice;
-    const minQty = promoCard.minQty || 1;
+    const basePrice = parseBrlNumber(promoCard.basePriceRaw) || promoPrice;
+
+    // Detecta Valor Minimo em R$ no nome da promocao (ex: "R - (MIN 100,00) CESTAO SNC")
+    const minValInName = rowInfo.name.match(/MIN\s*(?:R\$\s*)?(\d+(?:\.\d{3})*,\d{2})/i);
+    const minValueFromName = minValInName ? parseBrlNumber(minValInName[1]) : 0;
+    const minQtyForNameVal =
+      Number.isFinite(minValueFromName) && minValueFromName > 0 && Number.isFinite(basePrice) && basePrice > 0
+        ? Math.ceil(minValueFromName / basePrice)
+        : 1;
+
+    let minQty = Math.max(promoCard.minQty || 1, minQtyForNameVal);
     const finalQty = forceQty || qty;
 
     if (shouldBuy && finalQty >= minQty) {
@@ -1130,7 +1179,51 @@ async function inspectOrBuyInBluePromo(
       await qtyInp.fill(String(finalQty));
       await qtyInp.press('Enter');
       await qtyInp.blur();
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(1200);
+
+      // Verifica se o rodape do MIX DE PRODUTOS avisou "REGRAS PENDENTES: Adicione mais R$ X,XX para atingir o Valor Minimo"
+      const pendingRule = await mixDialog.evaluate((dlg) => {
+        const text = dlg.innerText || '';
+        const missMatch = text.match(/Adicione mais\s*R\$\s*([\d.]+,\d{2})\s*para atingir o\s*Valor M[ií]nimo/i);
+        const totMatch = text.match(/Total adicionado[\s\S]{0,30}?R\$\s*([\d.]+,\d{2})/i);
+        if (!missMatch) return null;
+        return {
+          missingRaw: missMatch[1],
+          totalAddedRaw: totMatch ? totMatch[1] : '',
+        };
+      });
+
+      if (pendingRule && !forceQty) {
+        // Zera a quantidade para nao deixar promocao incompleta pendente no carrinho e pergunta no Telegram!
+        await qtyInp.click();
+        await qtyInp.fill('0');
+        await qtyInp.press('Enter');
+        await qtyInp.blur();
+        await page.waitForTimeout(600);
+
+        const missingVal = parseBrlNumber(pendingRule.missingRaw);
+        const totalAddedVal = parseBrlNumber(pendingRule.totalAddedRaw);
+        const neededTotalVal =
+          Number.isFinite(missingVal) && Number.isFinite(totalAddedVal)
+            ? missingVal + totalAddedVal
+            : minValueFromName || 0;
+        const unitVal = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : promoPrice;
+        const neededQty =
+          Number.isFinite(missingVal) && Number.isFinite(unitVal) && unitVal > 0
+            ? finalQty + Math.ceil(missingVal / unitVal)
+            : minQty;
+
+        await clickTopRightX();
+        return {
+          addedInPromo: false,
+          isComboDetail: false,
+          rowIdx: rowInfo.rowIdx,
+          name: rowInfo.name,
+          price: promoPrice,
+          minQty: neededQty,
+          minValue: neededTotalVal > 0 ? neededTotalVal : null,
+        };
+      }
 
       const confirmPromoBtn = mixDialog.locator('button:has-text("ADICIONAR"), button:has-text("SALVAR"), button:has-text("CONFIRMAR")').last();
       if (await confirmPromoBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
@@ -1158,6 +1251,7 @@ async function inspectOrBuyInBluePromo(
       name: rowInfo.name,
       price: promoPrice,
       minQty,
+      minValue: Number.isFinite(minValueFromName) && minValueFromName > 0 ? minValueFromName : null,
     };
   };
 
@@ -1244,11 +1338,14 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         const isGeneric = catNorm.includes('GENERICO') || /\bGENERICO\b/.test(footerNorm);
         const isSimilar = catNorm.includes('SIMILAR') || /\bSIMILAR\b/.test(footerNorm);
         const pricing = parseCardPricing(c.fullText);
+        const stockMatch = (c.fullText || '').match(/EST\s*(\d+)\s*un/i);
+        const stockQty = stockMatch ? Number.parseInt(stockMatch[1], 10) : null;
         return {
           ...c,
           titleNorm,
           isGeneric,
           isSimilar,
+          stockQty,
           normalPrice: pricing.normalPrice,
           bestCondPrice: pricing.bestCondPrice,
           bestCondMinQty: pricing.bestCondMinQty,
@@ -1542,12 +1639,17 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
   await qtyInput.fill(String(targetQty));
   await qtyInput.press('Enter');
   await qtyInput.blur();
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(450);
 
   const appliedPrice =
     chosen.bestCondMinQty > 0 && targetQty >= chosen.bestCondMinQty && Number.isFinite(chosen.bestCondPrice)
       ? chosen.bestCondPrice
       : chosen.normalPrice;
+
+  const lowStockWarning =
+    chosen.stockQty != null && chosen.stockQty > 0 && chosen.stockQty <= 5
+      ? `⚠️ Esse item (${chosen.title}${chosen.lab ? ` [${chosen.lab}]` : ''}) provavelmente ta com o estoque furado (EST ${chosen.stockQty} un)`
+      : '';
 
   return {
     ok: true,
@@ -1555,6 +1657,7 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
     lab: chosen.lab || '',
     category: chosen.category || '',
     price: Number.isFinite(appliedPrice) ? appliedPrice : null,
+    lowStockWarning,
   };
 }
 
@@ -1777,6 +1880,7 @@ export async function submitDraftToNexfar(order, nexfarItems) {
   const pending = [];
   const decisions = [];
   const redirectedToMercadoFarma = [];
+  const lowStockWarnings = [];
 
   for (const item of nexfarItems) {
     try {
@@ -1787,6 +1891,7 @@ export async function submitDraftToNexfar(order, nexfarItems) {
       }
       if (res.ok) {
         added.push({ item, matchedTitle: res.matchedTitle, lab: res.lab, price: res.price });
+        if (res.lowStockWarning) lowStockWarnings.push(res.lowStockWarning);
       } else if (res.redirectToMercadoFarma) {
         redirectedToMercadoFarma.push(res.redirectToMercadoFarma);
       } else if (res.decisionNeeded) {
@@ -1819,6 +1924,11 @@ export async function submitDraftToNexfar(order, nexfarItems) {
       const priceLabel = a.price != null ? ` (R$ ${a.price.toFixed(2).replace('.', ',')})` : '';
       lines.push(`${i + 1}. ${a.matchedTitle}${labLabel} — Qtd: ${a.item.quantidade}${priceLabel}`);
     });
+  }
+
+  if (lowStockWarnings.length > 0) {
+    lines.push('');
+    lowStockWarnings.forEach((w) => lines.push(w));
   }
 
   if (pending.length > 0) {
@@ -2321,4 +2431,137 @@ export async function importCsvDraftToNexfar(order, nexfarItems) {
     addedCount: resolved.length,
     message: lines.join('\n'),
   };
+}
+
+/**
+ * Consulta rapida de preco em tempo real no Nexfar (somente leitura — NAO adiciona nada no carrinho!).
+ * Retorna os ate 5 resultados mais baratos com estoque, mostrando preco normal, oferta amarela e se tem promocao azul.
+ */
+export async function checkItemPriceInNexfar(item) {
+  const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
+  await ensureNexfarLoggedIn(page);
+
+  // Se nao estiver na tela de produtos (ex: esta na lista de clientes), entra no primeiro cliente para ver os precos
+  if (!page.url().includes('#/seller/product')) {
+    const startBtn = page.locator('button:has-text("INICIAR PEDIDO")').first();
+    if (await startBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+      await startBtn.click();
+      await page.waitForTimeout(2000);
+      const okBtn = page.locator('button:has-text("OK, ESTOU CIENTE")').first();
+      if (await okBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await okBtn.click();
+      }
+      await page.waitForURL(/#\/seller\/product/, { timeout: 12000 }).catch(() => {});
+      await page.waitForTimeout(1200);
+    }
+  }
+
+  const filterState = await applyCatalogFilters(page, item.laboratorio || '');
+  const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+  const isEanSearch = rawEan.length === 13;
+  const catalogHints = isEanSearch
+    ? []
+    : resolveFromNexfarCatalog(item.termo_busca, {
+        ehPrincipioAtivo: Boolean(item.eh_principio_ativo),
+        laboratorio: item.laboratorio || '',
+      });
+  const exactCatalogEan = catalogHints.find((h) => /^\d{13}$/.test(h));
+  const queries = isEanSearch
+    ? [rawEan]
+    : exactCatalogEan
+      ? [exactCatalogEan, ...buildSearchQueries(item.termo_busca)]
+      : [...new Set([...buildSearchQueries(item.termo_busca), ...catalogHints])];
+  const constraints = extractStrictConstraints(item.termo_busca);
+
+  let matched = [];
+
+  for (const query of queries) {
+    const { cards } = await fetchProductCards(page, query, filterState, 1);
+    if (!cards.length) continue;
+
+    let candidates = cards.map((c) => {
+      const catNorm = normalizeText(c.category);
+      const footerNorm = normalizeText(c.footerTags.join(' '));
+      const titleNorm = normalizeText(c.title);
+      const isGeneric = catNorm.includes('GENERICO') || /\bGENERICO\b/.test(footerNorm);
+      const isSimilar = catNorm.includes('SIMILAR') || /\bSIMILAR\b/.test(footerNorm);
+      const pricing = parseCardPricing(c.fullText);
+      const stockMatch = (c.fullText || '').match(/EST\s*(\d+)\s*un/i);
+      const stock = stockMatch ? stockMatch[1] : '';
+      return {
+        ...c,
+        titleNorm,
+        isGeneric,
+        isSimilar,
+        stock,
+        normalPrice: pricing.normalPrice,
+        bestCondPrice: pricing.bestCondPrice,
+        bestCondMinQty: pricing.bestCondMinQty,
+        price: pricing.normalPrice,
+      };
+    });
+
+    if (!isEanSearch) {
+      if (constraints.dosages.length > 0) {
+        const byDosage = candidates.filter((c) =>
+          constraints.dosages.every((d) => new RegExp(`\\b${d}\\b`).test(c.titleNorm))
+        );
+        if (byDosage.length) candidates = byDosage;
+      }
+      if (constraints.packCount) {
+        const byPack = candidates.filter((c) => matchesPackCount(c.title, c.titleNorm, constraints.packCount));
+        if (byPack.length) candidates = byPack;
+      }
+      if (constraints.form) {
+        const byForm = candidates.filter((c) => matchesFormConstraint(c.titleNorm, constraints.form));
+        if (byForm.length) candidates = byForm;
+      }
+      if (item.eh_principio_ativo) {
+        const genOnly = candidates.filter((c) => c.isGeneric);
+        if (genOnly.length) candidates = genOnly;
+      }
+      if (item.laboratorio) {
+        const labNorm = normalizeText(item.laboratorio);
+        const byLab = candidates.filter((c) => normalizeText(`${c.lab} ${c.fullText}`).includes(labNorm));
+        if (byLab.length) candidates = byLab;
+      }
+    }
+
+    candidates.sort((a, b) => {
+      const pa = Math.min(a.normalPrice, a.bestCondPrice);
+      const pb = Math.min(b.normalPrice, b.bestCondPrice);
+      return pa - pb;
+    });
+
+    if (candidates.length > 0) {
+      matched = candidates.slice(0, 5);
+      break;
+    }
+  }
+
+  if (matched.length === 0) {
+    return { message: `⚠️ Nao encontrei "${item.termo_busca}" com estoque disponivel no Nexfar.` };
+  }
+
+  const fmt = (v) => (Number.isFinite(v) ? `R$ ${v.toFixed(2).replace('.', ',')}` : 'N/D');
+  const lines = [`💲 CONSULTA DE PREÇO — ${item.termo_busca}`, ''];
+
+  matched.forEach((c, i) => {
+    const lab = c.lab ? ` [${c.lab}]` : '';
+    const cat = c.category ? ` (${c.category})` : '';
+    const stockNum = c.stock ? Number.parseInt(c.stock, 10) : null;
+    const est = c.stock ? ` • Est: ${c.stock} un` : '';
+    const furadoWarn = stockNum != null && stockNum > 0 && stockNum <= 5 ? `\n   ⚠️ Esse item (${c.title}) provavelmente ta com o estoque furado` : '';
+    lines.push(`${i + 1}. ${c.title}${lab}${cat}`);
+    let priceLine = `   💵 Normal: ${fmt(c.normalPrice)}${est}${furadoWarn}`;
+    if (c.bestCondMinQty > 1 && Number.isFinite(c.bestCondPrice) && c.bestCondPrice < c.normalPrice) {
+      priceLine += `\n   🟡 Oferta: ${fmt(c.bestCondPrice)} (a partir de ${c.bestCondMinQty} un)`;
+    }
+    if (c.hasBluePromo) {
+      priceLine += `\n   🔵 Tem Promoção Azul disponível`;
+    }
+    lines.push(priceLine);
+  });
+
+  return { message: lines.join('\n') };
 }

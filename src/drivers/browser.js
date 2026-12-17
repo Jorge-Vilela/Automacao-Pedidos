@@ -75,6 +75,30 @@ export async function getBrowserContext() {
   return ctx;
 }
 
+const optimizedPages = new WeakSet();
+const BLOCKED_DOMAINS = /jivosite|jivochat|google-analytics|googletagmanager|hotjar|facebook\.net|doubleclick|clarity\.ms/i;
+
+async function applyPageOptimizations(page) {
+  if (optimizedPages.has(page)) return;
+  optimizedPages.add(page);
+  try {
+    await page.route('**/*', (route) => {
+      const req = route.request();
+      const url = req.url();
+      if (BLOCKED_DOMAINS.test(url)) {
+        return route.abort();
+      }
+      if (config.headless) {
+        const type = req.resourceType();
+        if (type === 'image' || type === 'media' || type === 'font') {
+          return route.abort();
+        }
+      }
+      return route.continue();
+    });
+  } catch {}
+}
+
 /**
  * Retorna uma aba ja aberta contendo `urlSubstring`, ou abre uma nova aba nessa URL.
  */
@@ -82,6 +106,7 @@ export async function getOrOpenPage(targetUrl, urlSubstring) {
   const ctx = await getBrowserContext();
   const existing = ctx.pages().find((p) => p.url().includes(urlSubstring));
   if (existing) {
+    await applyPageOptimizations(existing);
     if (!config.headless) {
       await existing.bringToFront().catch(() => {});
     }
@@ -90,6 +115,7 @@ export async function getOrOpenPage(targetUrl, urlSubstring) {
   const page = ctx.pages().length === 1 && ctx.pages()[0].url() === 'about:blank'
     ? ctx.pages()[0]
     : await ctx.newPage();
+  await applyPageOptimizations(page);
   await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
   return page;
 }

@@ -1,6 +1,6 @@
 import { Bot, InlineKeyboard } from 'grammy';
 import { config, validateConfig } from './config.js';
-import { parseOrder, reviseOrder, parseCartChange } from './ai/parser.js';
+import { parseOrder, parseTextOrderLocally, reviseOrder, parseCartChange } from './ai/parser.js';
 import { parseSpreadsheetBuffer, parseDocxBuffer, tryParseGoogleUrl } from './ai/documentReader.js';
 import {
   savePendingOrder,
@@ -19,6 +19,8 @@ import { getOrOpenPage } from './drivers/browser.js';
 import {
   submitDraftToNexfar,
   importCsvDraftToNexfar,
+  checkItemPriceInNexfar,
+  lookupClientCnpjInNexfar,
   modifyCurrentNexfarCart,
   goToNexfarPaymentAndListTerms,
   selectTermAndSubmitNexfarOrder,
@@ -161,9 +163,14 @@ async function sendNexfarDecisions(ctx, decisions) {
         if (p.comboSummary) dLines.push(`  • ${p.comboSummary}`);
         decKb.text(`🔵 PROMOÇÃO ${idx + 1}: ${fmt(p.price)} (${shortName})`, `pricedec:${decId}:promo:${idx}`).row();
       } else {
-        const minLabel = p.minQty > 1 ? ` (min: ${p.minQty} un)` : '';
+        const minValTxt = p.minValue ? ` p/ bater ${fmt(p.minValue)}` : '';
+        const minLabel = p.minQty > 1 ? ` (min: ${p.minQty} un${minValTxt})` : '';
         dLines.push(`• 🔵 PROMOÇÃO ${idx + 1}: ${p.name} — ${fmt(p.price)}/un${minLabel}`);
-        decKb.text(`🔵 PROMOÇÃO ${idx + 1}: ${fmt(p.price)} (${shortName})`, `pricedec:${decId}:promo:${idx}`).row();
+        const btnLabel =
+          p.minQty > dec.item.quantidade
+            ? `🔵 PROMOÇÃO ${idx + 1}: aumentar p/ ${p.minQty} un (${fmt(p.price)})`
+            : `🔵 PROMOÇÃO ${idx + 1}: ${fmt(p.price)} (${shortName})`;
+        decKb.text(btnLabel, `pricedec:${decId}:promo:${idx}`).row();
       }
     });
 
@@ -257,6 +264,31 @@ async function handleGoToPayment(ctx) {
     await ctx.reply(`Erro ao ir para pagamento: ${err.message}`);
   }
 }
+
+bot.command(['preco', 'preço'], async (ctx) => {
+  const query = ctx.match?.trim();
+  if (!query) {
+    await ctx.reply('Uso: /preco <nome ou EAN do medicamento>\nExemplo: /preco losartana 50mg\nExemplo: /preco flavonid 500mg c/30');
+    return;
+  }
+
+  const parsed = parseTextOrderLocally(`Consulta\n1 ${query}`);
+  const item = parsed.itens[0];
+  if (!item) {
+    await ctx.reply('Nao entendi o nome do medicamento. Tente: /preco losartana 50mg');
+    return;
+  }
+
+  const statusMsg = await ctx.reply(`🔎 Consultando preço de "${item.termo_busca}" no Nexfar...`);
+  try {
+    const res = await checkItemPriceInNexfar(item);
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(res.message);
+  } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(`Erro ao consultar preço: ${err.message}`);
+  }
+});
 
 bot.command(['pagamento', 'finalizar'], async (ctx) => {
   await handleGoToPayment(ctx);
@@ -397,32 +429,38 @@ bot.callbackQuery(/^both:(.+)$/, async (ctx) => {
     return;
   }
 
-  await ctx.answerCallbackQuery({ text: 'Iniciando Nexfar + Mercado Farma...' }).catch(() => {});
+  await ctx.answerCallbackQuery({ text: 'Iniciando Nexfar + Mercado Farma em paralelo...' }).catch(() => {});
   const nexfarItems = record.order.itens.filter((i) => i.destino === 'NEXFAR');
   const mfItems = record.order.itens.filter((i) => i.destino === 'MERCADO_FARMA');
 
-  // 1. Nexfar primeiro
-  if (nexfarItems.length > 0) {
-    const stNex = await ctx.reply(`⏳ [1/2] Digitando ${nexfarItems.length} item(ns) no Nexfar...`);
+  // Pre-resolve o CNPJ no Nexfar 1 unica vez antes de disparar os 2 portais ao mesmo tempo (sem conflito de aba!)
+  let preloadedCnpj = null;
+  if (mfItems.length > 0) {
     try {
-      const result = await submitDraftToNexfar(record.order, nexfarItems);
-      await ctx.api.deleteMessage(ctx.chat.id, stNex.message_id).catch(() => {});
-      const kb = new InlineKeyboard().text('💳 Ir para Pagamento no Nexfar', 'nexfar_pay');
-      await ctx.reply(`💊 NEXFAR:\n${result.message}`, { reply_markup: kb });
-
-      await sendNexfarDecisions(ctx, result.decisions);
-    } catch (err) {
-      await ctx.api.deleteMessage(ctx.chat.id, stNex.message_id).catch(() => {});
-      await ctx.reply(`Erro no Nexfar: ${err.message}`);
-    }
+      preloadedCnpj = await lookupClientCnpjInNexfar(record.order);
+    } catch {}
   }
 
-  // 2. Mercado Farma em seguida
-  if (mfItems.length > 0) {
-    const stMf = await ctx.reply(`⏳ [2/2] Digitando ${mfItems.length} item(ns) no Mercado Farma (EMSMARCAS/MULTILAB)...`);
+  const stMsg = await ctx.reply(
+    `⚡ Digitando em PARALELO: Nexfar (${nexfarItems.length}) + Mercado Farma (${mfItems.length})...`
+  );
+
+  const runNexfar = async () => {
+    if (nexfarItems.length === 0) return;
     try {
-      const result = await submitDraftToMercadoFarma(record.order, mfItems);
-      await ctx.api.deleteMessage(ctx.chat.id, stMf.message_id).catch(() => {});
+      const result = await submitDraftToNexfar(record.order, nexfarItems);
+      const kb = new InlineKeyboard().text('💳 Ir para Pagamento no Nexfar', 'nexfar_pay');
+      await ctx.reply(`💊 NEXFAR:\n${result.message}`, { reply_markup: kb });
+      await sendNexfarDecisions(ctx, result.decisions);
+    } catch (err) {
+      await ctx.reply(`Erro no Nexfar: ${err.message}`);
+    }
+  };
+
+  const runMercadoFarma = async () => {
+    if (mfItems.length === 0) return;
+    try {
+      const result = await submitDraftToMercadoFarma(record.order, mfItems, preloadedCnpj);
       const kb = new InlineKeyboard()
         .text('✅ Enviar pedido no Mercado Farma', 'mf_send')
         .row()
@@ -449,10 +487,12 @@ bot.callbackQuery(/^both:(.+)$/, async (ctx) => {
         await ctx.reply(dLines.join('\n'), { reply_markup: decKb });
       }
     } catch (err) {
-      await ctx.api.deleteMessage(ctx.chat.id, stMf.message_id).catch(() => {});
       await ctx.reply(`Erro no Mercado Farma: ${err.message}`);
     }
-  }
+  };
+
+  await Promise.all([runNexfar(), runMercadoFarma()]);
+  await ctx.api.deleteMessage(ctx.chat.id, stMsg.message_id).catch(() => {});
 });
 
 bot.callbackQuery(/^nexfar:(.+)$/, async (ctx) => {
