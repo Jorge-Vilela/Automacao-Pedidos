@@ -4,3 +4,4 @@ node_modules/
 tmp/
 browser-profile/
 src/data/dailyCombos.json
+src/data/mfDailyLogin.json

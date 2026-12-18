@@ -2629,19 +2629,9 @@ export async function checkItemPriceInNexfar(item) {
   const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
   await ensureNexfarLoggedIn(page);
 
-  // Se nao estiver na tela de produtos (ex: esta na lista de clientes), entra no primeiro cliente para ver os precos
+  // Se nao estiver na tela de produtos (ex: esta na lista de clientes), abre a Farmacia SANTA ANITA para consultar precos
   if (!page.url().includes('#/seller/product')) {
-    const startBtn = page.locator('button:has-text("INICIAR PEDIDO")').first();
-    if (await startBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
-      await startBtn.click();
-      await page.waitForTimeout(2000);
-      const okBtn = page.locator('button:has-text("OK, ESTOU CIENTE")').first();
-      if (await okBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await okBtn.click();
-      }
-      await page.waitForURL(/#\/seller\/product/, { timeout: 12000 }).catch(() => {});
-      await page.waitForTimeout(1200);
-    }
+    await selectClientAndStartOrder(page, { razao_social: 'SANTA ANITA', cnpj: '' });
   }
 
   const filterState = await applyCatalogFilters(page, item.laboratorio || '');
@@ -2729,6 +2719,19 @@ export async function checkItemPriceInNexfar(item) {
 
   if (matched.length === 0) {
     return { message: `⚠️ Nao encontrei "${item.termo_busca}" com estoque disponivel no Nexfar.` };
+  }
+
+  // Se o item encontrado no Nexfar for EMS MARCAS ou MULTILAB, redireciona a consulta de preco para o Mercado Farma!
+  const topLabNorm = normalizeText(matched[0].lab || '');
+  if (topLabNorm.includes('EMS MARCAS') || topLabNorm.includes('MULTILAB')) {
+    const detectedLab = topLabNorm.includes('EMS MARCAS') ? 'EMSMARCAS' : 'MULTILAB';
+    return {
+      redirectToMercadoFarma: {
+        ...item,
+        laboratorio: detectedLab,
+        destino: 'MERCADO_FARMA',
+      },
+    };
   }
 
   const fmt = (v) => (Number.isFinite(v) ? `R$ ${v.toFixed(2).replace('.', ',')}` : 'N/D');

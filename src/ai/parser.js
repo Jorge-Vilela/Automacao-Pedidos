@@ -43,6 +43,31 @@ function loadMercadoFarmaCatalogBrands() {
 
 const { emsBrands: EMS_MARCAS_BRANDS, multilabBrands: MULTILAB_BRANDS } = loadMercadoFarmaCatalogBrands();
 
+function collapseDoubleLetters(str) {
+  return (str || '').replace(/([A-Z])\1+/g, '$1');
+}
+
+function findMatchingBrand(upperText, brandList) {
+  const collapsedText = collapseDoubleLetters(upperText);
+  for (const brand of brandList) {
+    if (upperText.includes(brand)) return brand;
+    const collapsedBrand = collapseDoubleLetters(brand);
+    if (collapsedBrand.length >= 4 && collapsedText.includes(collapsedBrand)) {
+      return brand;
+    }
+  }
+  return null;
+}
+
+function normalizeBrandSpelling(termo, matchedBrand) {
+  if (!matchedBrand || termo.includes(matchedBrand)) return termo;
+  const collapsedBrand = collapseDoubleLetters(matchedBrand);
+  const words = termo.split(/\s+/);
+  return words
+    .map((w) => (collapseDoubleLetters(w) === collapsedBrand ? matchedBrand : w))
+    .join(' ');
+}
+
 const ORDER_SCHEMA = {
   type: Type.OBJECT,
   properties: {
@@ -408,13 +433,14 @@ export function parseTextOrderLocally(rawText) {
     const eanEntry = ean ? findByEan(ean) : null;
 
     let destino = 'NEXFAR';
+    let matchedMfBrand = null;
     if (eanEntry) {
       destino = eanEntry.destino;
       laboratorio = eanEntry.laboratorio;
-    } else if (laboratorio === 'EMSMARCAS' || EMS_MARCAS_BRANDS.some((b) => upperBody.includes(b))) {
+    } else if (laboratorio === 'EMSMARCAS' || (matchedMfBrand = findMatchingBrand(upperBody, EMS_MARCAS_BRANDS))) {
       destino = 'MERCADO_FARMA';
       if (!laboratorio) laboratorio = 'EMSMARCAS';
-    } else if (laboratorio === 'MULTILAB' || MULTILAB_BRANDS.some((b) => upperBody.includes(b))) {
+    } else if (laboratorio === 'MULTILAB' || (matchedMfBrand = findMatchingBrand(upperBody, MULTILAB_BRANDS))) {
       destino = 'MERCADO_FARMA';
       if (!laboratorio) laboratorio = 'MULTILAB';
     }
@@ -422,6 +448,9 @@ export function parseTextOrderLocally(rawText) {
     let termoBusca = eanEntry
       ? eanEntry.produto.toUpperCase()
       : upperBody.replace(/\b(CAIXAS|CAIXA|CX|UNIDADES|UN)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (matchedMfBrand) {
+      termoBusca = normalizeBrandSpelling(termoBusca, matchedMfBrand);
+    }
     if (/GENERICA?\s+DIPROSPAN/i.test(upperBody)) {
       termoBusca = 'DIPROSPAN';
     } else if (/(?:GEN(?:ERICO)?\s+(?:DO\s+)?EXPEC|EXPEC\s+GEN(?:ERICO)?|OXOMEMAZ|CLOR\s+DE\s+OXOME)/i.test(upperBody)) {

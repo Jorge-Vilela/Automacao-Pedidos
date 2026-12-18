@@ -31,6 +31,9 @@ import {
   confirmAndSendMercadoFarmaOrder,
   executeMercadoFarmaComboDecision,
   openMercadoFarmaSession,
+  checkItemPriceInMercadoFarma,
+  removeItemFromMercadoFarmaCart,
+  clearMercadoFarmaCart,
 } from './drivers/mercadoFarma.js';
 
 validateConfig();
@@ -252,6 +255,9 @@ bot.command('start', async (ctx) => {
     'Comandos:\n' +
     '/editar <instrucao> — ajusta o resumo antes de digitar\n' +
     '/mudar <instrucao> — troca/remove/adiciona 1 item direto no carrinho aberto do Nexfar\n' +
+    '/preco <item> — consulta preço no Nexfar ou Mercado Farma (com combos)\n' +
+    '/tirarmf <item> — remove 1 item do carrinho do Mercado Farma\n' +
+    '/limparmf — limpa todo o carrinho do Mercado Farma\n' +
     '/navegador — abre o navegador persistente no Nexfar e Mercado Farma'
   );
 });
@@ -328,14 +334,68 @@ bot.command(['preco', 'preço'], async (ctx) => {
     return;
   }
 
-  const statusMsg = await ctx.reply(`🔎 Consultando preço de "${item.termo_busca}" no Nexfar...`);
+  const isMercadoFarma = item.destino === 'MERCADO_FARMA';
+  const statusMsg = await ctx.reply(
+    isMercadoFarma
+      ? `🔎 Consultando preço e combos de "${item.termo_busca}" no Mercado Farma (${item.laboratorio || 'EMS/MULTILAB'})...`
+      : `🔎 Consultando preço de "${item.termo_busca}" no Nexfar...`
+  );
   try {
-    const res = await checkItemPriceInNexfar(item);
+    let res = isMercadoFarma
+      ? await checkItemPriceInMercadoFarma(item)
+      : await checkItemPriceInNexfar(item);
+
+    if (res?.redirectToMercadoFarma) {
+      await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+      const mfStatus = await ctx.reply(
+        `🌐 "${item.termo_busca}" é ${res.redirectToMercadoFarma.laboratorio} — consultando preço e combos no Mercado Farma...`
+      );
+      try {
+        res = await checkItemPriceInMercadoFarma(res.redirectToMercadoFarma);
+        await ctx.api.deleteMessage(ctx.chat.id, mfStatus.message_id).catch(() => {});
+        await ctx.reply(res.message);
+        return;
+      } catch (mfErr) {
+        await ctx.api.deleteMessage(ctx.chat.id, mfStatus.message_id).catch(() => {});
+        await ctx.reply(`Erro ao consultar preço no Mercado Farma: ${mfErr.message}`);
+        return;
+      }
+    }
+
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(res.message);
   } catch (err) {
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(`Erro ao consultar preço: ${err.message}`);
+  }
+});
+
+bot.command(['limparmf', 'limpar_mf'], async (ctx) => {
+  const statusMsg = await ctx.reply('🧹 Limpando carrinho no Mercado Farma...');
+  try {
+    const res = await clearMercadoFarmaCart();
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(res.message);
+  } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(`Erro ao limpar carrinho no Mercado Farma: ${err.message}`);
+  }
+});
+
+bot.command(['tirarmf', 'removermf'], async (ctx) => {
+  const termo = ctx.match?.trim();
+  if (!termo) {
+    await ctx.reply('Uso: /tirarmf <nome ou EAN do produto>\nExemplo: /tirarmf gerovital 60\nExemplo: /tirarmf endcoff menta');
+    return;
+  }
+  const statusMsg = await ctx.reply(`🗑️ Removendo "${termo}" do carrinho do Mercado Farma...`);
+  try {
+    const res = await removeItemFromMercadoFarmaCart(termo);
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(res.message);
+  } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(`Erro ao remover item no Mercado Farma: ${err.message}`);
   }
 });
 
@@ -530,6 +590,7 @@ bot.callbackQuery(/^both:(.+)$/, async (ctx) => {
       const kb = new InlineKeyboard()
         .text('✅ Enviar pedido no Mercado Farma', 'mf_send')
         .row()
+        .text('🧹 Limpar carrinho MF', 'mf_clear')
         .text('❌ Nao enviar agora', 'mf_cancel');
       await ctx.reply(`🌐 MERCADO FARMA:\n${result.message}`, { reply_markup: kb });
 
@@ -805,6 +866,19 @@ bot.callbackQuery('mf_send', async (ctx) => {
   } catch (err) {
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(`Erro ao enviar pedido no Mercado Farma: ${err.message}`);
+  }
+});
+
+bot.callbackQuery('mf_clear', async (ctx) => {
+  await ctx.answerCallbackQuery({ text: 'Limpando carrinho do Mercado Farma...' }).catch(() => {});
+  const statusMsg = await ctx.reply('🧹 Limpando carrinho do Mercado Farma...');
+  try {
+    const res = await clearMercadoFarmaCart();
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(res.message);
+  } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    await ctx.reply(`Erro ao limpar carrinho no Mercado Farma: ${err.message}`);
   }
 });
 
