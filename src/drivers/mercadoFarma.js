@@ -466,7 +466,7 @@ async function addEmsMarcasItems(page, emsItems) {
   const topCatalogLink = page.locator('a:has-text("Catálogo A a Z"), button:has-text("Catálogo A a Z")').first();
   await topCatalogLink.waitFor({ state: 'visible', timeout: 10000 });
   await topCatalogLink.click();
-  await page.waitForTimeout(2200);
+  await page.waitForTimeout(1400);
 
   const searchInp = page
     .locator('input[placeholder*="Pesquise um produto"], input[placeholder*="EMS Marcas"]')
@@ -489,7 +489,7 @@ async function addEmsMarcasItems(page, emsItems) {
       await searchInp.fill('');
       await searchInp.fill(firstWord);
       await searchInp.press('Enter');
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(1200);
 
       const candidates = await page.evaluate((wantedQty) => {
         const cartBtns = Array.from(document.querySelectorAll('button')).filter((b) =>
@@ -756,7 +756,7 @@ async function addItemsInsideCombo(page, comboIdx, entries) {
     await qtyInput.fill(String(qty));
     await qtyInput.press('Enter').catch(() => {});
     await qtyInput.blur().catch(() => {});
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(250);
 
     // Fallback clicando no "+" se o campo continuou em 0
     const curVal = await qtyInput.inputValue().catch(() => '0');
@@ -775,13 +775,13 @@ async function addItemsInsideCombo(page, comboIdx, entries) {
     anyFilled = true;
   }
 
-  await page.waitForTimeout(600);
+  await page.waitForTimeout(300);
 
   const addOrderBtn = activeDialog.locator('button:has-text("Adicionar ao pedido")').last();
   if (anyFilled && (await addOrderBtn.isVisible({ timeout: 3000 }).catch(() => false)) && (await addOrderBtn.isEnabled().catch(() => false))) {
     await addOrderBtn.scrollIntoViewIfNeeded();
     await addOrderBtn.click();
-    await page.waitForTimeout(1800);
+    await page.waitForTimeout(1100);
     await closeMercadoFarmaModal(page);
     return true;
   }

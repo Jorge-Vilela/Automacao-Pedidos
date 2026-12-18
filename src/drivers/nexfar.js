@@ -319,16 +319,29 @@ async function selectClientAndStartOrder(page, order) {
   const startButtons = page.locator('button:has-text("INICIAR PEDIDO")');
   await startButtons.nth(chosenIndex).click();
 
-  // Trata o modal de Notificacoes (ex: "Atenção! Cliente possui títulos vencidos e a vencer.")
+  // Trata os modais de "Carrinho Ativo" e "Notificacoes" (ex: titulos vencidos/a vencer)
   let clientNotice = '';
-  const okButton = page.locator('button:has-text("OK, ESTOU CIENTE")');
+  let continuedActiveCart = false;
+  const continueCartBtn = page.locator('button:has-text("CONTINUAR CARRINHO")').first();
+  const okButton = page.locator('button:has-text("OK, ESTOU CIENTE")').first();
+
   try {
     await Promise.race([
       page.waitForURL(/#\/seller\/product/, { timeout: 10000 }),
+      continueCartBtn.waitFor({ state: 'visible', timeout: 10000 }),
       okButton.waitFor({ state: 'visible', timeout: 10000 }),
     ]);
 
-    if (await okButton.isVisible()) {
+    if (await continueCartBtn.isVisible().catch(() => false)) {
+      continuedActiveCart = true;
+      await continueCartBtn.click();
+      await Promise.race([
+        page.waitForURL(/#\/seller\/product/, { timeout: 8000 }),
+        okButton.waitFor({ state: 'visible', timeout: 8000 }),
+      ]).catch(() => {});
+    }
+
+    if (await okButton.isVisible().catch(() => false)) {
       clientNotice = await page.evaluate(() => {
         const dialog = document.querySelector('[role="dialog"], .MuiDialog-paper');
         return dialog ? (dialog.innerText || '').replace(/Notificações|OK, ESTOU CIENTE/gi, '').trim().replace(/\s+/g, ' ') : '';
@@ -340,8 +353,105 @@ async function selectClientAndStartOrder(page, order) {
   }
 
   await page.waitForURL(/#\/seller\/product/, { timeout: 15000 });
-  await page.waitForTimeout(1500);
-  return clientNotice;
+  await page.waitForTimeout(1200);
+  return { clientNotice, continuedActiveCart };
+}
+
+/**
+ * Abre o carrinho ativo no Nexfar, le os itens ja lancados (titulo, quantidade e preco)
+ * e volta para a tela de produtos para reaproveitar itens identicos sem redigitar.
+ */
+async function readActiveCartItems(page) {
+  try {
+    const cartBtn = page.locator('.cart-list-slider button').first();
+    if (!(await cartBtn.isVisible({ timeout: 3000 }).catch(() => false))) return [];
+
+    await cartBtn.click();
+    await page.waitForURL(/#\/seller\/cart/, { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(1000);
+
+    const prodTab = page.locator('[role="tab"]:has-text("PRODUTOS"), button:has-text("PRODUTOS")').first();
+    if (await prodTab.isVisible({ timeout: 4000 }).catch(() => false)) {
+      await prodTab.click();
+      await page.waitForTimeout(1000);
+    }
+
+    const items = await page.evaluate(() => {
+      const inputs = Array.from(document.querySelectorAll('input[type="number"]'));
+      const results = [];
+      for (const inp of inputs) {
+        const qty = Number.parseInt(inp.value || '0', 10);
+        if (!Number.isFinite(qty) || qty <= 0) continue;
+        const card = inp.closest('.MuiCard-root, .MuiPaper-root, tr') || inp.parentElement?.parentElement?.parentElement;
+        if (!card) continue;
+        const fullText = (card.innerText || '').trim();
+        const lines = fullText.split('\n').map((l) => l.trim()).filter(Boolean);
+        const title = lines.find((l) => l.length >= 6 && !/^\d+$/.test(l) && !/^R\$/.test(l) && !/^ALAGOAS$/i.test(l)) || lines[0] || '';
+        const priceMatches = [...fullText.matchAll(/R\$\s*([\d.]+,\d{2})/g)].map((m) => m[1]);
+        results.push({
+          title,
+          qty,
+          priceRaw: priceMatches[0] || '',
+          fullText: fullText.slice(0, 500),
+        });
+      }
+      return results;
+    });
+
+    // Volta para a tela de produtos
+    const backBtn = page.locator('button:has-text("VOLTAR")').first();
+    if (await backBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+      await backBtn.click();
+      await page.waitForURL(/#\/seller\/product/, { timeout: 8000 }).catch(() => {});
+      await page.waitForTimeout(800);
+    } else {
+      await page.goto(`${getBaseOrigin()}/#/seller/product`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(1000);
+    }
+
+    return items.map((it) => ({
+      ...it,
+      titleNorm: normalizeText(it.title),
+      price: parseBrlNumber(it.priceRaw),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function findMatchingCartItem(item, cartItems) {
+  if (!cartItems || cartItems.length === 0) return null;
+  const constraints = extractStrictConstraints(item.termo_busca);
+  const termNorm = normalizeText(item.termo_busca);
+  const skipPrefixes = new Set([
+    'GEN', 'GENERICO', 'CLOR', 'CLORIDRATO', 'MAL', 'MALEATO', 'SULF', 'SULFATO',
+    'ACIDO', 'DIPROPIONATO', 'BESILATO', 'SUCCINATO', 'COLIRIO', 'NEO', 'ENAN', 'DE', 'DA', 'DO',
+  ]);
+  const mainWord = termNorm.split(' ').find((w) => w.length >= 4 && !/^\d+$/.test(w) && !skipPrefixes.has(w)) || '';
+  const mainPrefix = mainWord.length <= 7 ? mainWord : mainWord.slice(0, 7);
+
+  for (const c of cartItems) {
+    if (constraints.isCombo && constraints.comboPrefixes.length >= 2) {
+      if (!constraints.comboPrefixes.every((p) => c.titleNorm.includes(p))) continue;
+    } else if (mainPrefix && !c.titleNorm.includes(mainPrefix)) {
+      continue;
+    }
+    if (constraints.dosages.length > 0 && !constraints.dosages.every((d) => new RegExp(`\\b${d}\\b`).test(c.titleNorm))) {
+      continue;
+    }
+    if (constraints.packCount && !matchesPackCount(c.title, c.titleNorm, constraints.packCount)) {
+      continue;
+    }
+    if (constraints.form && !matchesFormConstraint(c.titleNorm, constraints.form)) {
+      continue;
+    }
+    if (item.laboratorio) {
+      const labNorm = normalizeText(item.laboratorio);
+      if (!normalizeText(c.fullText).includes(labNorm)) continue;
+    }
+    return c;
+  }
+  return null;
 }
 
 /**
@@ -496,6 +606,9 @@ function buildSearchQueries(termoBusca) {
   if (norm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm)) {
     return ['DECONGEX'];
   }
+  if (/\bAMOX/.test(norm) && /\bCLAV/.test(norm)) {
+    return ['CLAVUL', 'AMOX'];
+  }
 
   const hasCombo = raw.includes('+');
 
@@ -547,11 +660,14 @@ function extractStrictConstraints(termoBusca) {
 
   const isDiprospan = norm.includes('DIPROSPAN') || (norm.includes('BETAMETASONA') && norm.includes('DIPROPIONATO'));
   const isDecongex = norm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm);
+  const isAmoxClav = /\bAMOX/.test(norm) && /\bCLAV/.test(norm);
 
-  // Se for associacao com "+", expande abreviacoes e exige presenca do prefixo (4 letras) de CADA componente
-  const comboParts = !isDiprospan && !isDecongex && termoBusca.includes('+')
-    ? termoBusca.split('+').map(expandComboPart).filter(Boolean)
-    : [];
+  // Se for associacao com "+" (ou amoxicilina+clavulanato mesmo sem "+"), exige prefixo (4 letras) de CADA componente
+  const comboParts = isAmoxClav
+    ? ['AMOXICILINA', 'CLAVULANATO']
+    : !isDiprospan && !isDecongex && termoBusca.includes('+')
+      ? termoBusca.split('+').map(expandComboPart).filter(Boolean)
+      : [];
   const comboPrefixes = comboParts.map((w) => w.slice(0, 4));
 
   // Forma farmaceutica
@@ -609,7 +725,7 @@ function extractStrictConstraints(termoBusca) {
   return {
     dosages: [...new Set(dosageMatches)],
     comboPrefixes: [...new Set(comboPrefixes)],
-    isCombo: !isDiprospan && !isDecongex && termoBusca.includes('+'),
+    isCombo: isAmoxClav || (!isDiprospan && !isDecongex && termoBusca.includes('+')),
     form: isNeolefrinNoite ? 'COMPRIMIDO' : form,
     packCount,
     wantNoite,
@@ -717,24 +833,45 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
   if (pageNum === 1) {
     let searchedInPlace = false;
 
-    // Otimizacao #1: se ja esta na tela de produtos, pesquisa direto na barra sem recarregar a pagina inteira!
+    // Otimizacao #1 + #2: se ja esta na tela de produtos, reutiliza a tela se a mesma busca ja esta aberta na pagina 1;
+    // senao pesquisa direto na barra sem disparar 2 requisicoes (Enter + clique duplicado)!
     if (page.url().includes('#/seller/product')) {
       const topSearchInput = page.locator('input[placeholder="Pesquisar"]').first();
       if (await topSearchInput.isVisible({ timeout: 800 }).catch(() => false)) {
-        const respPromise = page
-          .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4000 })
-          .catch(() => null);
-        await topSearchInput.click();
-        await topSearchInput.fill('');
-        await topSearchInput.fill(searchQuery);
-        await topSearchInput.press('Enter');
-        const searchBtn = page.locator('button:has-text("PESQUISAR")').first();
-        if (await searchBtn.isVisible({ timeout: 600 }).catch(() => false)) {
-          await searchBtn.click().catch(() => {});
+        const alreadySameScreen = await page
+          .evaluate((targetQ) => {
+            const inp = document.querySelector('input[placeholder="Pesquisar"]');
+            const curVal = (inp?.value || '').trim().toUpperCase();
+            const cardsCount = document.querySelectorAll('.MuiCardContent-root').length;
+            const activePageBtn = document.querySelector('.MuiPagination-root button.Mui-selected, nav[aria-label*="pagination" i] button[aria-current="true"]');
+            const activePage = activePageBtn ? (activePageBtn.innerText || '').trim() : '1';
+            return curVal === targetQ.trim().toUpperCase() && cardsCount > 0 && activePage === '1';
+          }, searchQuery)
+          .catch(() => false);
+
+        if (alreadySameScreen) {
+          searchedInPlace = true;
+        } else {
+          const respPromise = page
+            .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 3500 })
+            .catch(() => null);
+          await topSearchInput.click();
+          await topSearchInput.fill(searchQuery);
+          await topSearchInput.press('Enter');
+          const gotResp = await Promise.race([
+            respPromise,
+            new Promise((resolve) => setTimeout(() => resolve('fallback_click'), 1200)),
+          ]);
+          if (gotResp === 'fallback_click') {
+            const searchBtn = page.locator('button:has-text("PESQUISAR")').first();
+            if (await searchBtn.isVisible({ timeout: 400 }).catch(() => false)) {
+              await searchBtn.click().catch(() => {});
+            }
+            await respPromise;
+          }
+          await page.waitForTimeout(180);
+          searchedInPlace = true;
         }
-        await respPromise;
-        await page.waitForTimeout(350);
-        searchedInPlace = true;
       }
     }
 
@@ -742,18 +879,18 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
       const origin = getBaseOrigin();
       const productUrl = `${origin}/#/seller/product?search=${buildSearchParam(searchQuery, true, { ...filterState, page: 1 })}`;
       const respPromise = page
-        .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4500 })
+        .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4000 })
         .catch(() => null);
       await page.goto(productUrl, { waitUntil: 'domcontentloaded' });
       await respPromise;
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(220);
     }
 
     await ensureCatalogFiltersActive(page);
   } else {
     // Rola ate o final da pagina e clica no botao da proxima pagina (paginacao real do Nexfar)
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(180);
 
     const pageNumBtn = page
       .locator(`.MuiPagination-root button:has-text("${pageNum}"), nav[aria-label*="pagination" i] button:has-text("${pageNum}")`)
@@ -763,19 +900,19 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
       .first();
 
     const respPromise = page
-      .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4000 })
+      .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 3500 })
       .catch(() => null);
 
-    if (await pageNumBtn.isVisible({ timeout: 1200 }).catch(() => false)) {
+    if (await pageNumBtn.isVisible({ timeout: 900 }).catch(() => false)) {
       await pageNumBtn.scrollIntoViewIfNeeded();
       await pageNumBtn.click();
       await respPromise;
-      await page.waitForTimeout(400);
-    } else if (await nextBtn.isVisible({ timeout: 1200 }).catch(() => false)) {
+      await page.waitForTimeout(200);
+    } else if (await nextBtn.isVisible({ timeout: 900 }).catch(() => false)) {
       await nextBtn.scrollIntoViewIfNeeded();
       await nextBtn.click();
       await respPromise;
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(200);
     } else {
       return { cards: [], hasNextPage: false };
     }
@@ -814,6 +951,10 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
         const lab = footerTags[1] || '';
 
         const hasBluePromo = Boolean(el.querySelector('.promotion-badge.combo'));
+        const hasYellowOffer = Boolean(
+          el.querySelector('.promotion-badge:not(.combo), [class*="offer" i]') ||
+          /Ofertas|Melhor condi/i.test(el.innerText || '')
+        );
 
         return {
           idx,
@@ -822,6 +963,7 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
           lab,
           footerTags,
           hasBluePromo,
+          hasYellowOffer,
           fullText: (el.innerText || '').slice(0, 650),
         };
       })
@@ -851,7 +993,7 @@ async function clickTopRightDialogX(page) {
     return false;
   });
   if (!clicked) await page.keyboard.press('Escape');
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(350);
 }
 
 /**
@@ -864,10 +1006,10 @@ async function inspectYellowOffers(page, cardLocator, chosen, targetQty) {
     .first();
 
   let opened = false;
-  if (await yellowBadge.isVisible({ timeout: 1000 }).catch(() => false)) {
+  if (await yellowBadge.isVisible({ timeout: 600 }).catch(() => false)) {
     await yellowBadge.click().catch(() => {});
-    await page.waitForTimeout(900);
-    opened = await page.locator('[role="dialog"], .MuiDialog-paper').last().isVisible({ timeout: 1500 }).catch(() => false);
+    await page.waitForTimeout(450);
+    opened = await page.locator('[role="dialog"], .MuiDialog-paper').last().isVisible({ timeout: 1200 }).catch(() => false);
   }
 
   if (!opened) {
@@ -1309,25 +1451,31 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
 
   const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
   const isEanSearch = rawEan.length === 13;
-  const catalogHints = isEanSearch
-    ? []
-    : resolveFromNexfarCatalog(item.termo_busca, {
-        ehPrincipioAtivo: Boolean(item.eh_principio_ativo),
-        laboratorio: item.laboratorio || '',
-      });
+  const termNormInit = normalizeText(item.termo_busca);
+  const isAmoxClavQuery = !isEanSearch && /\bAMOX/.test(termNormInit) && /\bCLAV/.test(termNormInit);
+  const catalogHints =
+    isEanSearch || isAmoxClavQuery
+      ? []
+      : resolveFromNexfarCatalog(item.termo_busca, {
+          ehPrincipioAtivo: Boolean(item.eh_principio_ativo),
+          laboratorio: item.laboratorio || '',
+        });
   // Se o catalogo achou 1 EAN unico de 13 digitos, usa o EAN primeiro; senao pesquisa pelo nome principal limpo (ex: "PROPRANOLOL")
   const exactCatalogEan = catalogHints.find((h) => /^\d{13}$/.test(h));
   const queries = isEanSearch
     ? [rawEan]
-    : exactCatalogEan
-      ? [exactCatalogEan, ...buildSearchQueries(item.termo_busca)]
-      : [...new Set([...buildSearchQueries(item.termo_busca), ...catalogHints])];
+    : isAmoxClavQuery
+      ? ['CLAVUL', 'AMOX']
+      : exactCatalogEan
+        ? [exactCatalogEan, ...buildSearchQueries(item.termo_busca)]
+        : [...new Set([...buildSearchQueries(item.termo_busca), ...catalogHints])];
   const constraints = extractStrictConstraints(item.termo_busca);
 
   let chosen = null;
 
   for (const query of queries) {
-    for (let pageNum = 1; pageNum <= 3; pageNum++) {
+    const maxPages = isAmoxClavQuery ? 5 : 3;
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
       const { cards, hasNextPage } = await fetchProductCards(page, query, filterState, pageNum);
       if (cards.length === 0) break;
 
@@ -1367,8 +1515,9 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         candidates = candidates.filter((c) => {
           const allMatch = constraints.comboPrefixes.every((pref) => c.titleNorm.includes(pref));
           if (!allMatch) return false;
-          // Evita pegar combinacao de 3 principios (ex: CETO+BETA+NEOM) quando pediu so 2 (ex: CETO+BETA)
-          const plusInTitle = (c.title.match(/\+/g) || []).length;
+          // Remove "+" dentro de dosagens (ex: "500MG+125MG", "400MG+57MG") antes de contar componentes!
+          const titleWithoutDosagePlus = c.title.replace(/\d+(?:[.,]\d+)?\s*(?:MG|MCG|G|ML|UI)(?:\/(?:ML|G))?\s*\+\s*\d+/gi, '');
+          const plusInTitle = (titleWithoutDosagePlus.match(/\+/g) || []).length;
           if (plusInTitle > wantedPlusCount) return false;
           return true;
         });
@@ -1579,9 +1728,15 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
 
   const cardLocator = page.locator('.MuiCardContent-root').nth(chosen.idx);
 
-  // 1. Verifica ofertas em amarelo / Melhor condicao (ex: Neosoro R$ 2,69 a partir de 120 un.)
+  // 1. Verifica ofertas em amarelo / Melhor condicao:
+  // Otimizacao: se o cliente JA pediu >= a quantidade da "Melhor condicao" do card E NAO ha Promocao Azul,
+  // pula a abertura do modal de Ofertas (ja pegou o melhor preco automaticamente!).
+  // Se houver Promocao Azul junto ou se pediu menos que a Melhor condicao, inspeciona e pergunta no Telegram.
   let yellowOptions = [];
-  if (!skipMinQtyPrompt) {
+  const alreadyMetBestCond = chosen.bestCondMinQty > 0 && targetQty >= chosen.bestCondMinQty;
+  const hasAnyYellowSignal = Boolean(chosen.hasYellowOffer || chosen.bestCondMinQty > 0);
+  const shouldInspectYellow = !skipMinQtyPrompt && hasAnyYellowSignal && (chosen.hasBluePromo || !alreadyMetBestCond);
+  if (shouldInspectYellow) {
     try {
       yellowOptions = await inspectYellowOffers(page, cardLocator, chosen, targetQty);
     } catch {}
@@ -1639,7 +1794,7 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
   await qtyInput.fill(String(targetQty));
   await qtyInput.press('Enter');
   await qtyInput.blur();
-  await page.waitForTimeout(450);
+  await page.waitForTimeout(220);
 
   const appliedPrice =
     chosen.bestCondMinQty > 0 && targetQty >= chosen.bestCondMinQty && Number.isFinite(chosen.bestCondPrice)
@@ -1873,8 +2028,7 @@ function getGeolabPreferenceRule(item, order) {
 export async function submitDraftToNexfar(order, nexfarItems) {
   const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
 
-  const clientNotice = await selectClientAndStartOrder(page, order);
-  const filterState = await applyCatalogFilters(page, order.somente_laboratorio || '');
+  const { clientNotice, continuedActiveCart } = await selectClientAndStartOrder(page, order);
 
   const added = [];
   const pending = [];
@@ -1882,7 +2036,34 @@ export async function submitDraftToNexfar(order, nexfarItems) {
   const redirectedToMercadoFarma = [];
   const lowStockWarnings = [];
 
-  for (const item of nexfarItems) {
+  let itemsToType = nexfarItems;
+  let reusedCount = 0;
+
+  if (continuedActiveCart) {
+    const existingCartItems = await readActiveCartItems(page);
+    if (existingCartItems.length > 0) {
+      const remaining = [];
+      for (const item of nexfarItems) {
+        const existing = findMatchingCartItem(item, existingCartItems);
+        if (existing && existing.qty === item.quantidade) {
+          added.push({
+            item,
+            matchedTitle: `${existing.title} (♻️ já no carrinho)`,
+            lab: item.laboratorio || '',
+            price: Number.isFinite(existing.price) ? existing.price : null,
+          });
+          reusedCount += 1;
+        } else {
+          remaining.push(item);
+        }
+      }
+      itemsToType = remaining;
+    }
+  }
+
+  const filterState = itemsToType.length > 0 ? await applyCatalogFilters(page, order.somente_laboratorio || '') : {};
+
+  for (const item of itemsToType) {
     try {
       const geoPref = getGeolabPreferenceRule(item, order);
       let res = await addItemToNexfarDraft(page, geoPref ? geoPref.primaryItem : item, filterState);
@@ -1908,6 +2089,13 @@ export async function submitDraftToNexfar(order, nexfarItems) {
   lines.push(`🏥 Cliente: ${order.razao_social || order.cnpj}`);
   if (clientNotice) {
     lines.push(`📌 Aviso Nexfar: ${clientNotice}`);
+  }
+  if (continuedActiveCart) {
+    lines.push(
+      reusedCount > 0
+        ? `♻️ Carrinho ativo continuado: ${reusedCount} item(ns) já estavam iguais no carrinho e foram reaproveitados!`
+        : '♻️ Carrinho ativo continuado (nenhum item idêntico encontrado, itens novos adicionados).'
+    );
   }
   lines.push(`✅ Digitados no carrinho (rascunho): ${added.length}/${nexfarItems.length}`);
   if (redirectedToMercadoFarma.length > 0) {
@@ -2339,7 +2527,7 @@ export async function importCsvDraftToNexfar(order, nexfarItems) {
   await fs.writeFile(csvPath, csvLines.join('\n'), 'utf8');
 
   const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
-  const clientNotice = await selectClientAndStartOrder(page, order);
+  const { clientNotice } = await selectClientAndStartOrder(page, order);
 
   // 1. Clica no botao flutuante de importacao em lote no canto inferior direito
   const fab = page.locator('.button-floating-container button, .button-floating-container').first();
