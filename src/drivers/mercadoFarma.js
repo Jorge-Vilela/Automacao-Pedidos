@@ -7,6 +7,65 @@ import { lookupClientCnpjInNexfar } from './nexfar.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAILY_COMBOS_PATH = path.resolve(__dirname, '../data/dailyCombos.json');
+const DAILY_LOGIN_PATH = path.resolve(__dirname, '../data/mfDailyLogin.json');
+
+function getTodayKey() {
+  return new Date().toLocaleDateString('en-CA');
+}
+
+function hasDoneDailyRelogin(todayKey) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DAILY_LOGIN_PATH, 'utf8'));
+    return Boolean(raw && raw.date === todayKey);
+  } catch {
+    return false;
+  }
+}
+
+function markDailyReloginDone(todayKey) {
+  try {
+    fs.mkdirSync(path.dirname(DAILY_LOGIN_PATH), { recursive: true });
+    fs.writeFileSync(DAILY_LOGIN_PATH, JSON.stringify({ date: todayKey, at: new Date().toISOString() }, null, 2), 'utf8');
+  } catch {}
+}
+
+async function logoutFromMercadoFarma(page) {
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  await page.waitForTimeout(250);
+
+  const sairBtn = page.locator('header, nav').getByText('Sair', { exact: true }).first();
+  if (await sairBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+    await sairBtn.hover().catch(() => {});
+    await page.waitForTimeout(700);
+
+    const logoutOpt = page
+      .locator('[role="menuitem"], [role="menu"] button, [role="menu"] a, div[data-radix-popper-content-wrapper] button, div[data-radix-popper-content-wrapper] a, div[data-radix-popper-content-wrapper] div')
+      .filter({ hasText: /Sair da conta|Encerrar|Desconectar|^Sair$/i })
+      .first();
+
+    if (await logoutOpt.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await logoutOpt.click({ force: true }).catch(() => {});
+    } else {
+      await sairBtn.click().catch(() => {});
+      await page.waitForTimeout(500);
+      if (await logoutOpt.isVisible({ timeout: 1200 }).catch(() => false)) {
+        await logoutOpt.click({ force: true }).catch(() => {});
+      }
+    }
+    await page.waitForTimeout(1500);
+  }
+
+  // Garante que saiu de fato (se ainda estiver logado, limpa storage e vai para /login)
+  const repBtn = page.locator('button:has-text("Entrar como representante"), a:has-text("Entrar como representante")').first();
+  if (!(await repBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
+    await page.evaluate(() => {
+      try { localStorage.clear(); } catch {}
+      try { sessionStorage.clear(); } catch {}
+    }).catch(() => {});
+    await page.goto(`${mercadoFarmaOrigin}/login`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await page.waitForTimeout(1200);
+  }
+}
 
 function loadDailyCombos(todayKey) {
   try {
@@ -143,12 +202,33 @@ export async function openMercadoFarmaSession() {
   const repButton = page.locator('button:has-text("Entrar como representante"), a:has-text("Entrar como representante")').first();
   const needsManualLogin = 'Não consegui abrir ou concluir o login de representante. Confira a aba do Mercado Farma no navegador e tente novamente.';
 
+  const todayKey = getTodayKey();
+
   if (!loginTab) {
     await acceptCookiesIfVisible(page);
     await repButton.or(sessionMarker).first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => {
       throw new Error('Não consegui identificar a tela do Mercado Farma. Abra o portal pelo /navegador e confira a sessão.');
     });
-    if (await sessionMarker.isVisible()) return { page, reauthenticated: false };
+
+    if (await sessionMarker.isVisible()) {
+      const hasStaleError = await page
+        .locator('text=/Não foi possível verificar a situação das suas lojas|Erro ao carregar produtos/i')
+        .first()
+        .isVisible({ timeout: 600 })
+        .catch(() => false);
+
+      if (hasDoneDailyRelogin(todayKey) && !hasStaleError) {
+        return { page, reauthenticated: false };
+      }
+
+      // Primeira entrada do dia no Mercado Farma (ou sessao expirada): sai e entra novamente na conta!
+      await logoutFromMercadoFarma(page);
+      await acceptCookiesIfVisible(page);
+      await repButton.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {
+        throw new Error(needsManualLogin);
+      });
+    }
+
     if (new URL(page.url()).origin !== mercadoFarmaOrigin) throw new Error(needsManualLogin);
     await acceptCookiesIfVisible(page);
     await Promise.all([
@@ -184,6 +264,7 @@ export async function openMercadoFarmaSession() {
   await sessionMarker.waitFor({ state: 'visible', timeout: 12000 }).catch(() => {
     throw new Error('O Mercado Farma voltou do login, mas não encontrei a sessão de representante. Confira o navegador antes de tentar novamente.');
   });
+  markDailyReloginDone(todayKey);
   return { page, reauthenticated: true };
 }
 
@@ -191,61 +272,149 @@ export async function openMercadoFarmaSession() {
  * Seleciona a loja no Mercado Farma usando o CNPJ completo copiado do Nexfar.
  */
 async function selectStoreInMercadoFarma(page, cnpjInfo, fallbackName) {
-  const searchStr = cnpjInfo?.cnpj || cnpjInfo?.digits || fallbackName || '';
-  if (!searchStr) {
+  const targetFormatted = (cnpjInfo?.cnpj || '').trim();
+  const targetDigits = (cnpjInfo?.digits || targetFormatted.replace(/\D/g, '')).trim();
+  const searchCandidates = [...new Set([targetFormatted, targetDigits, fallbackName].filter(Boolean))];
+  if (searchCandidates.length === 0) {
     throw new Error('Nao foi possivel obter o CNPJ nem a razao social do cliente.');
+  }
+
+  // Se ja estiver dentro da loja certa (confere CNPJ formatado ou digitos no topo da tela), nao precisa trocar!
+  if (targetDigits.length === 14 && new URL(page.url()).pathname !== '/selecionar-loja') {
+    const alreadyInTargetStore = await page
+      .evaluate((digits) => {
+        const headerText = (document.querySelector('header, nav')?.innerText || document.body.innerText.slice(0, 600)).replace(/\D/g, '');
+        return headerText.includes(digits);
+      }, targetDigits)
+      .catch(() => false);
+    if (alreadyInTargetStore) {
+      return;
+    }
   }
 
   const storeInput = page.locator('input[placeholder*="Digite um CNPJ"], input[placeholder*="CNPJ"]').first();
 
-  // Sempre que ja estiver dentro de alguma loja, passa o mouse em "Sair" -> clica em "Personificar outra loja"
-  if (!(await storeInput.isVisible({ timeout: 2000 }).catch(() => false))) {
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForTimeout(300);
-    const sairBtn = page.locator('header, nav').locator('text="Sair"').first();
+  // 1. Garante que chegamos na tela "Personificar outra loja" (/selecionar-loja)
+  if (!(await storeInput.isVisible({ timeout: 1500 }).catch(() => false))) {
+    await closeMercadoFarmaModal(page).catch(() => {});
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+    await page.waitForTimeout(250);
+
+    const sairBtn = page.locator('header, nav').getByText('Sair', { exact: true }).first();
     const sairFallback = page.locator('button:has-text("Sair"), a:has-text("Sair"), span:has-text("Sair")').first();
-    const targetSair = (await sairBtn.isVisible({ timeout: 2000 }).catch(() => false)) ? sairBtn : sairFallback;
+    const targetSair = (await sairBtn.isVisible({ timeout: 1500 }).catch(() => false)) ? sairBtn : sairFallback;
 
-    if (await targetSair.isVisible({ timeout: 2000 }).catch(() => false)) {
+    if (await targetSair.isVisible({ timeout: 1500 }).catch(() => false)) {
       await targetSair.hover().catch(() => {});
-      await page.waitForTimeout(1500);
+      await page.waitForTimeout(900);
       const personificarOpt = page.getByText('Personificar outra loja', { exact: false }).first();
-      if (await personificarOpt.isVisible({ timeout: 3000 }).catch(() => false)) {
-        await personificarOpt.click();
-        await page.waitForTimeout(2500);
+      if (!(await personificarOpt.isVisible({ timeout: 1500 }).catch(() => false))) {
+        // Fallback: alguns layouts abrem o menu de "Sair" no clique
+        await targetSair.click().catch(() => {});
+        await page.waitForTimeout(700);
       }
-    }
-  }
-
-  if (await storeInput.isVisible({ timeout: 5000 }).catch(() => false)) {
-    await storeInput.click();
-    await storeInput.fill(searchStr);
-    await page.waitForTimeout(2200);
-
-    const resultItem = page.locator(`text="${cnpjInfo?.cnpj || ''}"`).first();
-    if (cnpjInfo?.cnpj && (await resultItem.isVisible({ timeout: 3000 }).catch(() => false))) {
-      await resultItem.click();
-    } else {
-      await storeInput.press('ArrowDown').catch(() => {});
-      await storeInput.press('Enter').catch(() => {});
-      await page.waitForTimeout(800);
-      const firstOption = page.locator('[role="option"], [role="listbox"] li, button:has-text("Acessar"), button:has-text("Selecionar")').first();
-      if (await firstOption.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await firstOption.click();
+      if (await personificarOpt.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await personificarOpt.click({ force: true }).catch(() => {});
+        await storeInput.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
       }
     }
 
-    await page.waitForTimeout(3000);
+    // Fallback infalivel: vai direto para /selecionar-loja se o menu hover nao abriu o input
+    if (!(await storeInput.isVisible({ timeout: 1500 }).catch(() => false))) {
+      await page.goto(`${mercadoFarmaOrigin}/selecionar-loja`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await storeInput.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+    }
   }
 
-  // Trava de seguranca: confirma que a loja selecionada tem o CNPJ certo
-  if (cnpjInfo?.cnpj) {
-    const confirmed = await page.evaluate((target) => {
-      return (document.body.innerText || '').includes(target);
-    }, cnpjInfo.cnpj);
+  // 2. Digita o CNPJ e clica na loja correspondente na lista
+  if (await storeInput.isVisible({ timeout: 4000 }).catch(() => false)) {
+    for (const term of searchCandidates) {
+      await storeInput.click();
+      await storeInput.fill('');
+      await storeInput.fill(term);
+      await page.waitForTimeout(1800);
+
+      // Procura opcao clicavel contendo o CNPJ (formatado ou digitos) ou o nome
+      const clickedOption = await page.evaluate(
+        ({ formatted, digits, fallback }) => {
+          const norm = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+          const nodes = Array.from(
+            document.querySelectorAll(
+              '[role="option"], [role="listbox"] li, [cmdk-item], ul li, button, a, div[class*="item" i], div[class*="option" i], div[class*="card" i]'
+            )
+          );
+          const visible = nodes.filter((el) => {
+            if (el.closest('header, nav, footer')) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 40 || r.height < 18 || r.height > 260) return false;
+            const t = (el.innerText || '').trim();
+            if (!t || t.length > 300) return false;
+            return true;
+          });
+
+          const matchByCnpj = visible.find((el) => {
+            const t = el.innerText || '';
+            const d = t.replace(/\D/g, '');
+            return (formatted && t.includes(formatted)) || (digits.length === 14 && d.includes(digits));
+          });
+          if (matchByCnpj) {
+            matchByCnpj.click();
+            return true;
+          }
+
+          if (fallback) {
+            const fbNorm = norm(fallback).split(' ')[0];
+            const matchByName = visible.find((el) => fbNorm.length >= 4 && norm(el.innerText).includes(fbNorm));
+            if (matchByName) {
+              matchByName.click();
+              return true;
+            }
+          }
+          return false;
+        },
+        { formatted: targetFormatted, digits: targetDigits, fallback: fallbackName || '' }
+      );
+
+      if (!clickedOption) {
+        await storeInput.press('ArrowDown').catch(() => {});
+        await storeInput.press('Enter').catch(() => {});
+        await page.waitForTimeout(600);
+        const firstOption = page.locator('[role="option"], [role="listbox"] li, button:has-text("Acessar"), button:has-text("Selecionar")').first();
+        if (await firstOption.isVisible({ timeout: 1500 }).catch(() => false)) {
+          await firstOption.click().catch(() => {});
+        }
+      }
+
+      // Aguarda sair de /selecionar-loja e carregar o cabecalho da nova loja
+      await page
+        .waitForFunction(
+          (digits) => {
+            if (location.pathname === '/selecionar-loja') return false;
+            if (!digits) return true;
+            const bodyDigits = (document.body.innerText || '').slice(0, 1200).replace(/\D/g, '');
+            return bodyDigits.includes(digits);
+          },
+          targetDigits,
+          { timeout: 6000 }
+        )
+        .catch(() => {});
+
+      if (new URL(page.url()).pathname !== '/selecionar-loja') break;
+    }
+  }
+
+  // 3. Trava de seguranca: confirma que a loja selecionada tem o CNPJ certo (formatado ou so digitos)
+  if (targetDigits.length === 14) {
+    const confirmed = await page.evaluate(
+      ({ formatted, digits }) => {
+        const text = document.body.innerText || '';
+        return text.includes(formatted) || text.replace(/\D/g, '').includes(digits);
+      },
+      { formatted: targetFormatted, digits: targetDigits }
+    );
     if (!confirmed) {
       throw new Error(
-        `Nao consegui trocar a loja no Mercado Farma para ${cnpjInfo.cnpj}. Troque manualmente para essa loja e tente novamente.`
+        `Nao consegui trocar a loja no Mercado Farma para ${targetFormatted || targetDigits}. Troque manualmente para essa loja e tente novamente.`
       );
     }
   }
@@ -261,10 +430,13 @@ async function selectMixfarmaDistributors(page) {
     return;
   }
 
-  const massivoLink = page.locator('a:has-text("Pedido massivo"), button:has-text("Pedido massivo")').first();
+  const massivoLink = page.locator('a[href="/pedido-massivo"], a:has-text("Pedido massivo"), button:has-text("Pedido massivo")').first();
   if (await massivoLink.isVisible({ timeout: 2000 }).catch(() => false)) {
     await massivoLink.click();
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(1600);
+  } else if (!page.url().includes('/pedido-massivo')) {
+    await page.goto(`${mercadoFarmaOrigin}/pedido-massivo`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(1600);
   }
 
   // Confere novamente apos entrar em Pedido massivo se ja esta liberado o Catalogo A-Z
@@ -419,9 +591,15 @@ async function addMultilabItems(page, multilabItems) {
           const text = card.innerText || '';
           if (!/un\.\s*dispon/i.test(text)) continue;
 
-          const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
-          const price = priceMatch ? Number.parseFloat(priceMatch[1].replace(/\./g, '').replace(',', '.')) : 999999;
-          const title = (text.split('\n').map((l) => l.trim()).filter(Boolean)[0] || '').slice(0, 120);
+          const allPrices = [...text.matchAll(/R\$\s*([\d.]+,\d{2})/g)].map((m) =>
+            Number.parseFloat(m[1].replace(/\./g, '').replace(',', '.'))
+          );
+          const price =
+            allPrices.length >= 2 && /R\$\s*[\d.]+,\d{2}\s*\(un\.\)/i.test(text)
+              ? allPrices[1]
+              : allPrices[0] || 999999;
+          const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+          const title = (lines.find((l) => l.length > 6 && !/^\d+[.,]\d+%$/.test(l)) || lines[0] || '').slice(0, 120);
           out.push({ btnIdx: i, price, title, fullText: text, distributor: 'Mixfarma - AL' });
         }
         return out;
@@ -462,11 +640,85 @@ async function addMultilabItems(page, multilabItems) {
  * 4. Coloca a quantidade e clica no botao do carrinho do card
  * 5. Clica em "Carrinho" la em cima na direita
  */
+/**
+ * Na barra lateral "Distribuidores" do Catalogo A a Z, DESMARCA sempre a caixinha "Acripel"
+ * e garante que "Mixfarma" fique marcada (100% prioridade Mixfarma!).
+ */
+async function uncheckAcripelFilterInCatalog(page) {
+  try {
+    const acripelText = page.getByText(/^Acripel$/i).first();
+    if (!(await acripelText.isVisible({ timeout: 2500 }).catch(() => false))) return;
+
+    const acripelChecked = await acripelText.evaluate((el) => {
+      let node = el;
+      for (let d = 0; d < 4 && node; d++) {
+        const cb = node.querySelector('button[role="checkbox"], input[type="checkbox"]');
+        if (cb) {
+          return cb.getAttribute('aria-checked') === 'true' || cb.getAttribute('data-state') === 'checked' || cb.checked === true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    });
+
+    if (acripelChecked) {
+      await acripelText.scrollIntoViewIfNeeded().catch(() => {});
+      await acripelText.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(800);
+    }
+
+    // Garante que Mixfarma continuou marcada
+    const mixText = page.getByText(/^Mixfarma$/i).first();
+    if (await mixText.isVisible({ timeout: 1000 }).catch(() => false)) {
+      const mixChecked = await mixText.evaluate((el) => {
+        let node = el;
+        for (let d = 0; d < 4 && node; d++) {
+          const cb = node.querySelector('button[role="checkbox"], input[type="checkbox"]');
+          if (cb) {
+            return cb.getAttribute('aria-checked') === 'true' || cb.getAttribute('data-state') === 'checked' || cb.checked === true;
+          }
+          node = node.parentElement;
+        }
+        return true;
+      });
+      if (!mixChecked) {
+        await mixText.click({ force: true }).catch(() => {});
+        await page.waitForTimeout(800);
+      }
+    }
+  } catch {}
+}
+
+async function openMercadoFarmaCart(page) {
+  await closeMercadoFarmaModal(page).catch(() => {});
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  await page.waitForTimeout(200);
+
+  const cartLink = page.locator('a[href="/carrinho"]').first();
+  if (await cartLink.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await cartLink.click({ timeout: 3000 }).catch(() => {});
+    await page.waitForURL(/\/carrinho/, { timeout: 4000 }).catch(() => {});
+    await page.waitForTimeout(1200);
+  }
+  if (!page.url().includes('/carrinho')) {
+    await page.goto(`${mercadoFarmaOrigin}/carrinho`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(1500);
+  }
+}
+
+async function openEmsCatalogAz(page) {
+  await closeMercadoFarmaModal(page).catch(() => {});
+  if (!page.url().includes('/catalogo/categoria/1/produtos')) {
+    // Vai direto pela rota oficial (evita travar se o cabecalho estiver fora da viewport!)
+    await page.goto(`${mercadoFarmaOrigin}/catalogo/categoria/1/produtos`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(1400);
+  }
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  await uncheckAcripelFilterInCatalog(page);
+}
+
 async function addEmsMarcasItems(page, emsItems) {
-  const topCatalogLink = page.locator('a:has-text("Catálogo A a Z"), button:has-text("Catálogo A a Z")').first();
-  await topCatalogLink.waitFor({ state: 'visible', timeout: 10000 });
-  await topCatalogLink.click();
-  await page.waitForTimeout(1400);
+  await openEmsCatalogAz(page);
 
   const searchInp = page
     .locator('input[placeholder*="Pesquise um produto"], input[placeholder*="EMS Marcas"]')
@@ -489,7 +741,9 @@ async function addEmsMarcasItems(page, emsItems) {
       await searchInp.fill('');
       await searchInp.fill(firstWord);
       await searchInp.press('Enter');
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(1100);
+      // Mercado Farma pode resetar o filtro Distribuidores apos nova busca -> desmarca Acripel sempre!
+      await uncheckAcripelFilterInCatalog(page);
 
       const candidates = await page.evaluate((wantedQty) => {
         const cartBtns = Array.from(document.querySelectorAll('button')).filter((b) =>
@@ -509,8 +763,14 @@ async function addEmsMarcasItems(page, emsItems) {
           const isMixfarma = /MIXFARMA/i.test(text);
           const hasEnoughStock = stock >= wantedQty;
           const distPriority = isMixfarma && hasEnoughStock ? 2 : hasEnoughStock ? 1 : 0;
-          const priceMatch = text.match(/R\$\s*([\d.]+,\d{2})/);
-          const price = priceMatch ? Number.parseFloat(priceMatch[1].replace(/\./g, '').replace(',', '.')) : 999999;
+          const allPrices = [...text.matchAll(/R\$\s*([\d.]+,\d{2})/g)].map((m) =>
+            Number.parseFloat(m[1].replace(/\./g, '').replace(',', '.'))
+          );
+          // Pula o preco riscado "R$ 22,00 (un.)" e pega o preco liquido real (ex: R$ 12,91)
+          const price =
+            allPrices.length >= 2 && /R\$\s*[\d.]+,\d{2}\s*\(un\.\)/i.test(text)
+              ? allPrices[1]
+              : allPrices[0] || 999999;
 
           const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
           const title = (lines.find((l) => l.length > 6 && !/^\d+[.,]\d+%$/.test(l)) || lines[0] || '').slice(0, 120);
@@ -556,22 +816,114 @@ async function addEmsMarcasItems(page, emsItems) {
     }
   }
 
-  // Rola pro topo e clica em "Carrinho" la em cima na direita para revisar e ficar pronto para enviar
-  await page.evaluate(() => window.scrollTo(0, 0));
-  await page.waitForTimeout(400);
-  const topCartBtn = page.locator('header, nav').getByText('Carrinho', { exact: false }).first();
-  if (await topCartBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
-    await topCartBtn.click();
-    await page.waitForTimeout(2500);
-  } else {
-    const fallbackCart = page.getByText('Carrinho', { exact: false }).first();
-    if (await fallbackCart.isVisible({ timeout: 2500 }).catch(() => false)) {
-      await fallbackCart.click();
-      await page.waitForTimeout(2500);
+  // Abre o Carrinho (/carrinho) para revisar, garantir 100% Mixfarma e deixar pronto para enviar
+  await openMercadoFarmaCart(page);
+
+  // PRIORIDADE 100% MIXFARMA - AL: troca todos os itens que cairam em Acripel (ou outra distr.) para Mixfarma - AL
+  // sempre que a Mixfarma tiver estoque suficiente!
+  const switchedToMixfarma = await forceAllCartItemsToMixfarma(page);
+  if (switchedToMixfarma > 0) {
+    for (const a of added) {
+      if (a.distributor !== 'Mixfarma - AL') {
+        a.distributor = 'Mixfarma - AL';
+      }
     }
   }
 
   return { added, pending };
+}
+
+/**
+ * Percorre os itens do Carrinho no Mercado Farma que estao em Acripel (ou outra distribuidora)
+ * e troca 100% deles para "Mixfarma - AL" sempre que houver estoque disponivel na Mixfarma.
+ * So mantem Acripel quando o item realmente NAO existir ou estiver sem estoque na Mixfarma.
+ */
+async function forceAllCartItemsToMixfarma(page) {
+  let switchedCount = 0;
+  const skippedKeys = new Set();
+
+  for (let attempt = 0; attempt < 30; attempt++) {
+    // Encontra o primeiro botao de troca de distribuidora que esteja em Acripel (e ainda nao tentamos)
+    const target = await page.evaluate((skippedArr) => {
+      const skipped = new Set(skippedArr);
+      const candidates = Array.from(document.querySelectorAll('button, [role="button"], [role="combobox"]'));
+      for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i];
+        const text = (el.innerText || '').trim();
+        if (!/Acripel/i.test(text) || !/un\.\s*dispon/i.test(text)) continue;
+        // Nao pega item de dropdown ja aberto
+        if (/Distribuidor selecionado/i.test(text)) continue;
+
+        const r = el.getBoundingClientRect();
+        if (r.width < 80 || r.height < 20) continue;
+
+        const row = el.closest('div[class*="border"], li, article') || el.parentElement?.parentElement;
+        const rowText = (row?.innerText || '').trim();
+        const eanMatch = rowText.match(/\b(\d{13})\b/);
+        const key = eanMatch ? eanMatch[1] : rowText.slice(0, 60);
+        if (skipped.has(key)) continue;
+
+        const qtyInp = row?.querySelector('input');
+        const qty = qtyInp ? Number.parseInt(qtyInp.value || '1', 10) || 1 : 1;
+
+        el.setAttribute('data-mf-switch-target', '1');
+        return { key, qty };
+      }
+      return null;
+    }, [...skippedKeys]);
+
+    if (!target) break;
+
+    const switchBtn = page.locator('[data-mf-switch-target="1"]').first();
+    await switchBtn.scrollIntoViewIfNeeded().catch(() => {});
+    await switchBtn.click({ force: true }).catch(() => {});
+    await page.evaluate(() => {
+      document.querySelectorAll('[data-mf-switch-target]').forEach((el) => el.removeAttribute('data-mf-switch-target'));
+    }).catch(() => {});
+    await page.waitForTimeout(700);
+
+    // Procura a opcao "Mixfarma - AL" dentro do dropdown aberto e verifica se tem estoque suficiente
+    const mixClicked = await page.evaluate((wantedQty) => {
+      const nodes = Array.from(document.querySelectorAll('button, [role="option"], [role="menuitem"], li, div'));
+      const mixOptions = nodes.filter((el) => {
+        const t = (el.innerText || '').trim();
+        if (!/Mixfarma\s*-\s*AL/i.test(t) || !/un\.\s*dispon/i.test(t)) return false;
+        if (t.length > 180) return false;
+        // Ignora o proprio botao ja selecionado de outro card (procura o card do popover/dropdown)
+        const r = el.getBoundingClientRect();
+        return r.width >= 120 && r.height >= 30 && r.height <= 130;
+      });
+
+      // Prefere a opcao mais especifica (menor texto) dentro do dropdown aberto (que tambem mostra Acripel perto)
+      const inOpenMenu = mixOptions
+        .filter((el) => {
+          const parentText = (el.parentElement?.innerText || '').trim();
+          return /Distribuidor selecionado/i.test(parentText) || /Acripel/i.test(parentText);
+        })
+        .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+
+      const chosen = inOpenMenu[0];
+      if (!chosen) return { ok: false, reason: 'no_mixfarma_option' };
+
+      const stockMatch = (chosen.innerText || '').match(/(\d+)\s*un\.\s*dispon/i);
+      const stock = stockMatch ? Number.parseInt(stockMatch[1], 10) : 0;
+      if (stock < wantedQty) return { ok: false, reason: `low_stock_${stock}` };
+
+      chosen.click();
+      return { ok: true, stock };
+    }, target.qty);
+
+    if (mixClicked.ok) {
+      switchedCount += 1;
+      await page.waitForTimeout(1000);
+    } else {
+      skippedKeys.add(target.key);
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(350);
+    }
+  }
+
+  return switchedCount;
 }
 
 /**
@@ -594,9 +946,14 @@ async function closeMercadoFarmaModal(page) {
  * preco e quantidade minima (sem adicionar ainda).
  */
 async function scanMercadoFarmaCombos(page) {
-  const combosBtn = page.locator('button:has-text("Lista de Combos")').first();
-  if (!(await combosBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
-    return [];
+  let combosBtn = page.locator('button:has-text("Lista de Combos")').first();
+  if (!(await combosBtn.isVisible({ timeout: 2000 }).catch(() => false))) {
+    await page.goto(`${mercadoFarmaOrigin}/pedido-massivo`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await page.waitForTimeout(1500);
+    combosBtn = page.locator('button:has-text("Lista de Combos")').first();
+    if (!(await combosBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
+      return [];
+    }
   }
 
   await combosBtn.click();
@@ -1043,32 +1400,35 @@ export async function confirmAndSendMercadoFarmaOrder() {
     throw new Error('Entrei novamente no Mercado Farma. Confira a loja e o carrinho e abra o pedido de novo antes de confirmar o envio.');
   }
 
-  let openSendBtn = page.locator('button:has-text("Enviar pedido")').first();
-  if (!(await openSendBtn.isVisible({ timeout: 2000 }).catch(() => false))) {
-    // Se ainda estiver no Catalogo A a Z, sobe pro topo e clica em "Carrinho" primeiro
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForTimeout(400);
-    const topCartBtn = page.locator('header, nav').getByText('Carrinho', { exact: false }).first();
-    if (await topCartBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await topCartBtn.click();
-      await page.waitForTimeout(2500);
-    }
+  let openSendBtn = page
+    .locator('button:has-text("Enviar pedido"), button:has-text("Finalizar pedido"), button:has-text("Concluir pedido")')
+    .first();
+  const alreadyVisibleEnabled =
+    (await openSendBtn.isVisible({ timeout: 1500 }).catch(() => false)) &&
+    (await openSendBtn.isEnabled().catch(() => false));
+
+  if (!alreadyVisibleEnabled) {
+    // Vai direto para /carrinho (via link a[href="/carrinho"] ou URL direta)
+    await openMercadoFarmaCart(page);
+    await forceAllCartItemsToMixfarma(page).catch(() => {});
   }
 
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await page.waitForTimeout(500);
 
-  openSendBtn = page.locator('button:has-text("Enviar pedido")').first();
+  openSendBtn = page
+    .locator('button:has-text("Enviar pedido"), button:has-text("Finalizar pedido"), button:has-text("Concluir pedido")')
+    .first();
   await openSendBtn.waitFor({ state: 'visible', timeout: 8000 });
   await openSendBtn.click();
   await page.waitForTimeout(1500);
 
-  // Se abrir o painel "Informacoes de pagamento", marca "O pedido nao tem ordem de compra" e clica em Enviar pedido
+  // Fluxo 1 (Multilab / Pedido massivo): painel "Informacoes de pagamento" com checkbox "O pedido nao tem ordem de compra"
   const noPoLabel = page
     .locator('label:has-text("O pedido não tem ordem de compra"), label:has-text("O pedido nao tem ordem de compra")')
     .first();
 
-  if (await noPoLabel.isVisible({ timeout: 3000 }).catch(() => false)) {
+  if (await noPoLabel.isVisible({ timeout: 2500 }).catch(() => false)) {
     const cb = noPoLabel.locator('input[type="checkbox"]').first();
     const isChecked = (await cb.count()) > 0 ? await cb.isChecked() : false;
     if (!isChecked) {
@@ -1076,14 +1436,447 @@ export async function confirmAndSendMercadoFarmaOrder() {
       await page.waitForTimeout(600);
     }
 
-    const finalSendBtn = page.locator('button:has-text("Enviar pedido")').last();
+    const finalSendBtn = page.locator('button:has-text("Enviar pedido"), button:has-text("Confirmar pedido")').last();
     if (await finalSendBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
       await finalSendBtn.click();
       await page.waitForTimeout(2500);
     }
   }
 
+  // Fluxo 2 (EMS Marcas / Carrinho): abre o painel lateral "Finalizar pedido" com o botao azul "Confirmar pedido"!
+  const confirmOrderBtn = page.locator('button:has-text("Confirmar pedido")').last();
+  if (await confirmOrderBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+    await confirmOrderBtn.scrollIntoViewIfNeeded().catch(() => {});
+    await confirmOrderBtn.click();
+    await page.waitForTimeout(2500);
+
+    // Se apos clicar em Confirmar pedido ainda aparecer o checkbox de ordem de compra, marca e confirma
+    if (await noPoLabel.isVisible({ timeout: 1500 }).catch(() => false)) {
+      const cb = noPoLabel.locator('input[type="checkbox"]').first();
+      const isChecked = (await cb.count()) > 0 ? await cb.isChecked() : false;
+      if (!isChecked) {
+        await noPoLabel.click();
+        await page.waitForTimeout(500);
+      }
+      const btn2 = page.locator('button:has-text("Confirmar pedido"), button:has-text("Enviar pedido")').last();
+      if (await btn2.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await btn2.click();
+        await page.waitForTimeout(2500);
+      }
+    }
+  }
+
+  // Trava de seguranca: se o botao "Confirmar pedido" ainda estiver visivel na tela, avisa que NAO confirmou!
+  if (await confirmOrderBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+    throw new Error('Cliquei em "Confirmar pedido" mas o painel "Finalizar pedido" continuou aberto. Confira no Chrome!');
+  }
+
   return {
-    message: '✅ Pedido ENVIADO com sucesso no Mercado Farma!',
+    message: '✅ Pedido ENVIADO e CONFIRMADO com sucesso no Mercado Farma!',
   };
+}
+
+/**
+ * Remove 1 item especifico do carrinho aberto no Mercado Farma (/carrinho).
+ */
+export async function removeItemFromMercadoFarmaCart(termo) {
+  const { page, reauthenticated } = await openMercadoFarmaSession();
+  if (reauthenticated || new URL(page.url()).pathname === '/selecionar-loja') {
+    throw new Error('Nenhuma loja aberta no Mercado Farma. Selecione uma loja primeiro.');
+  }
+
+  await openMercadoFarmaCart(page);
+
+  const targetNorm = normalizeText(termo);
+  const rawDigits = (termo || '').replace(/\D/g, '');
+
+  const found = await page.evaluate(
+    ({ normTarget, digits }) => {
+      const norm = (s) =>
+        (s || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase()
+          .replace(/[^A-Z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const tokens = normTarget.split(' ').filter((t) => t.length >= 2);
+      // Cada linha de produto no carrinho tem um input de quantidade e um botao de lixeira vermelho na direita
+      const inputs = Array.from(document.querySelectorAll('input'));
+      let best = null;
+
+      for (const inp of inputs) {
+        if (inp.closest('header, nav')) continue;
+        const row = inp.closest('div[class*="border"], li, article') || inp.parentElement?.parentElement?.parentElement;
+        if (!row) continue;
+        const rowText = (row.innerText || '').trim();
+        if (!rowText || rowText.length > 600) continue;
+
+        const rowNorm = norm(rowText);
+        const hits =
+          digits.length === 13 && rowText.includes(digits)
+            ? 100
+            : tokens.filter((t) => rowNorm.includes(t)).length;
+        if (hits <= 0) continue;
+
+        // Procura o botao de lixeira (ultimo botao da linha com svg ou icone vermelho)
+        const rowBtns = Array.from(row.querySelectorAll('button')).filter((b) => {
+          const t = (b.innerText || '').trim();
+          return !t && b.querySelector('svg');
+        });
+        const trashBtn = rowBtns[rowBtns.length - 1];
+        if (!trashBtn) continue;
+
+        const lines = rowText.split('\n').map((l) => l.trim()).filter(Boolean);
+        const title =
+          lines.find((l) => l.length > 6 && !/^(Mais prazo|EMS Marcas|Multilab|\d+[.,]\d+%)$/i.test(l)) ||
+          lines[0] ||
+          termo;
+
+        if (!best || hits > best.hits) {
+          best = { hits, title, trashBtn };
+        }
+      }
+
+      if (!best) return null;
+      best.trashBtn.setAttribute('data-mf-trash-target', '1');
+      return { title: best.title };
+    },
+    { normTarget: targetNorm, digits: rawDigits }
+  );
+
+  if (!found) {
+    return {
+      removed: false,
+      message: `⚠️ Nao encontrei "${termo}" no carrinho do Mercado Farma.`,
+    };
+  }
+
+  const trashLoc = page.locator('[data-mf-trash-target="1"]').first();
+  await trashLoc.scrollIntoViewIfNeeded().catch(() => {});
+  await trashLoc.click({ force: true });
+  await page.evaluate(() => {
+    document.querySelectorAll('[data-mf-trash-target]').forEach((el) => el.removeAttribute('data-mf-trash-target'));
+  }).catch(() => {});
+  await page.waitForTimeout(800);
+
+  // Confirma modal se aparecer ("Remover", "Confirmar", "Sim")
+  const confirmBtn = page
+    .locator('[role="dialog"] button:has-text("Remover"), [role="dialog"] button:has-text("Confirmar"), [role="dialog"] button:has-text("Sim")')
+    .last();
+  if (await confirmBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await confirmBtn.click().catch(() => {});
+    await page.waitForTimeout(800);
+  }
+
+  return {
+    removed: true,
+    message: `🗑️ Item removido do carrinho do Mercado Farma: ${found.title}`,
+  };
+}
+
+/**
+ * Limpa TODOS os itens do carrinho aberto no Mercado Farma (/carrinho).
+ */
+export async function clearMercadoFarmaCart() {
+  const { page, reauthenticated } = await openMercadoFarmaSession();
+  if (reauthenticated || new URL(page.url()).pathname === '/selecionar-loja') {
+    throw new Error('Nenhuma loja aberta no Mercado Farma. Selecione uma loja primeiro.');
+  }
+
+  await openMercadoFarmaCart(page);
+
+  // 1. Se existir botao direto de "Limpar carrinho" / "Esvaziar carrinho"
+  const clearAllBtn = page
+    .locator('button:has-text("Limpar carrinho"), button:has-text("Esvaziar carrinho"), button:has-text("Remover todos")')
+    .first();
+  if (await clearAllBtn.isVisible({ timeout: 1200 }).catch(() => false)) {
+    await clearAllBtn.click({ force: true });
+    await page.waitForTimeout(700);
+    const confirmBtn = page
+      .locator('[role="dialog"] button:has-text("Limpar"), [role="dialog"] button:has-text("Remover"), [role="dialog"] button:has-text("Confirmar"), [role="dialog"] button:has-text("Sim")')
+      .last();
+    if (await confirmBtn.isVisible({ timeout: 1200 }).catch(() => false)) {
+      await confirmBtn.click().catch(() => {});
+      await page.waitForTimeout(1200);
+    }
+    return {
+      removedCount: -1,
+      message: '🧹 Carrinho do Mercado Farma limpo com sucesso!',
+    };
+  }
+
+  // 2. Caso contrario, clica na lixeira vermelha de cada item ate esvaziar tudo
+  let removedCount = 0;
+  for (let i = 0; i < 60; i++) {
+    const hasTrash = await page.evaluate(() => {
+      const inputs = Array.from(document.querySelectorAll('input'));
+      for (const inp of inputs) {
+        if (inp.closest('header, nav')) continue;
+        const row = inp.closest('div[class*="border"], li, article') || inp.parentElement?.parentElement?.parentElement;
+        if (!row) continue;
+        const rowBtns = Array.from(row.querySelectorAll('button')).filter((b) => {
+          const t = (b.innerText || '').trim();
+          return !t && b.querySelector('svg');
+        });
+        const trashBtn = rowBtns[rowBtns.length - 1];
+        if (trashBtn) {
+          trashBtn.setAttribute('data-mf-trash-next', '1');
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (!hasTrash) break;
+
+    const btn = page.locator('[data-mf-trash-next="1"]').first();
+    await btn.scrollIntoViewIfNeeded().catch(() => {});
+    await btn.click({ force: true }).catch(() => {});
+    await page.evaluate(() => {
+      document.querySelectorAll('[data-mf-trash-next]').forEach((el) => el.removeAttribute('data-mf-trash-next'));
+    }).catch(() => {});
+    await page.waitForTimeout(650);
+
+    const confirmBtn = page
+      .locator('[role="dialog"] button:has-text("Remover"), [role="dialog"] button:has-text("Confirmar"), [role="dialog"] button:has-text("Sim")')
+      .last();
+    if (await confirmBtn.isVisible({ timeout: 600 }).catch(() => false)) {
+      await confirmBtn.click().catch(() => {});
+      await page.waitForTimeout(600);
+    }
+
+    removedCount += 1;
+  }
+
+  if (removedCount === 0) {
+    return {
+      removedCount: 0,
+      message: '✅ O carrinho do Mercado Farma já estava vazio!',
+    };
+  }
+
+  return {
+    removedCount,
+    message: `🧹 Carrinho do Mercado Farma limpo! (${removedCount} item(ns) removido(s))`,
+  };
+}
+
+let santaAnitaCnpjCache = null;
+
+/**
+ * Consulta somente leitura de precos e combos/promocoes no Mercado Farma (EMS MARCAS ou MULTILAB)
+ * para o comando /preco (nao adiciona nada ao carrinho!).
+ * Se nenhuma loja estiver personificada, usa automaticamente o CNPJ da Farmacia SANTA ANITA.
+ */
+export async function checkItemPriceInMercadoFarma(item) {
+  const { page } = await openMercadoFarmaSession();
+  if (new URL(page.url()).pathname === '/selecionar-loja') {
+    if (!santaAnitaCnpjCache?.cnpj) {
+      santaAnitaCnpjCache = await lookupClientCnpjInNexfar({ razao_social: 'SANTA ANITA', cnpj: '' });
+    }
+    await selectStoreInMercadoFarma(page, santaAnitaCnpjCache, 'SANTA ANITA');
+  }
+
+  const isMultilab = /MULTILAB/i.test(item.laboratorio || '');
+  const rawEan =
+    (item.ean || '').replace(/\D/g, '') ||
+    (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+  const searchTerm =
+    rawEan.length === 13
+      ? rawEan
+      : normalizeText(item.termo_busca).split(' ')[0] || item.termo_busca;
+
+  const fmt = (v) =>
+    Number.isFinite(v) && v < 999999 ? `R$ ${v.toFixed(2).replace('.', ',')}` : 'N/D';
+
+  // 1. Para EMS MARCAS, verifica tambem combos/promocoes do dia (cache diario instantaneo)
+  let matchingCombos = [];
+  if (!isMultilab) {
+    try {
+      const todayKey = new Date().toISOString().slice(0, 10);
+      let comboCatalog =
+        dailyComboCache.date === todayKey ? dailyComboCache.entries : loadDailyCombos(todayKey);
+      if (!comboCatalog) {
+        comboCatalog = await scanMercadoFarmaCombos(page);
+        if (comboCatalog.length > 0) {
+          dailyComboCache.date = todayKey;
+          dailyComboCache.entries = comboCatalog;
+          saveDailyCombos(todayKey, comboCatalog);
+        }
+      } else {
+        dailyComboCache.date = todayKey;
+        dailyComboCache.entries = comboCatalog;
+      }
+
+      matchingCombos = (comboCatalog || [])
+        .map((e) => ({
+          ...e,
+          hits: scoreMercadoFarmaCandidate(item.termo_busca, e.title),
+        }))
+        .filter((e) => e.hits > 0)
+        .sort((a, b) => (b.hits !== a.hits ? b.hits - a.hits : a.price - b.price))
+        .slice(0, 4);
+    } catch {}
+  }
+
+  // 2. Consulta preco normal no Catalogo A a Z (EMS MARCAS) ou Catalogo A-Z (MULTILAB)
+  let results = [];
+  if (isMultilab) {
+    await selectMixfarmaDistributors(page);
+    const catalogBtn = page.locator('button:has-text("Catálogo A-Z")').first();
+    await catalogBtn.waitFor({ state: 'visible', timeout: 10000 });
+    await catalogBtn.click();
+    await page.waitForTimeout(1400);
+
+    const searchInp = page.locator('input[placeholder*="Buscar por nome ou EAN"]').first();
+    await searchInp.waitFor({ state: 'visible', timeout: 8000 });
+    await searchInp.click();
+    await searchInp.fill(searchTerm);
+    await searchInp.press('Enter');
+    await page.waitForTimeout(1200);
+
+    results = await page.evaluate(() => {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-paper'));
+      const dialog = dialogs[dialogs.length - 1] || document;
+      const cartBtns = Array.from(dialog.querySelectorAll('button')).filter((b) =>
+        /R\$\s*[\d.,]+/.test(b.innerText || '')
+      );
+      const out = [];
+      for (const btn of cartBtns) {
+        const card =
+          btn.closest('div[class*="card" i], div[class*="product" i], article') ||
+          btn.parentElement?.parentElement;
+        if (!card) continue;
+        const text = card.innerText || '';
+        const stockMatch = text.match(/(\d+)\s*un\.\s*dispon/i);
+        const allPrices = [...text.matchAll(/R\$\s*([\d.]+,\d{2})/g)].map((m) =>
+          Number.parseFloat(m[1].replace(/\./g, '').replace(',', '.'))
+        );
+        const price =
+          allPrices.length >= 2 && /R\$\s*[\d.]+,\d{2}\s*\(un\.\)/i.test(text)
+            ? allPrices[1]
+            : allPrices[0] || 999999;
+        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+        const title = (lines.find((l) => l.length > 6 && !/^\d+[.,]\d+%$/.test(l)) || lines[0] || '').slice(0, 120);
+        out.push({
+          title,
+          price,
+          stock: stockMatch ? Number.parseInt(stockMatch[1], 10) : null,
+          distributor: 'Mixfarma - AL',
+          fullText: text,
+        });
+      }
+      return out;
+    });
+
+    await closeMercadoFarmaModal(page).catch(() => {});
+  } else {
+    await openEmsCatalogAz(page);
+
+    const searchInp = page
+      .locator('input[placeholder*="Pesquise um produto"], input[placeholder*="EMS Marcas"]')
+      .first();
+    await searchInp.waitFor({ state: 'visible', timeout: 10000 });
+    await searchInp.click();
+    await searchInp.fill(searchTerm);
+    await searchInp.press('Enter');
+    await page.waitForTimeout(1100);
+    await uncheckAcripelFilterInCatalog(page);
+
+    results = await page.evaluate(() => {
+      const cartBtns = Array.from(document.querySelectorAll('button')).filter((b) =>
+        /R\$\s*[\d.,]+/.test(b.innerText || '')
+      );
+      const out = [];
+      for (const btn of cartBtns) {
+        const card =
+          btn.closest('div[class*="card" i], div[class*="product" i], article') ||
+          btn.parentElement?.parentElement;
+        if (!card) continue;
+        const text = card.innerText || '';
+        const stockMatch = text.match(/(\d+)\s*un\.\s*dispon/i);
+        const allPrices = [...text.matchAll(/R\$\s*([\d.]+,\d{2})/g)].map((m) =>
+          Number.parseFloat(m[1].replace(/\./g, '').replace(',', '.'))
+        );
+        const price =
+          allPrices.length >= 2 && /R\$\s*[\d.]+,\d{2}\s*\(un\.\)/i.test(text)
+            ? allPrices[1]
+            : allPrices[0] || 999999;
+        const isMixfarma = /MIXFARMA\s*-\s*AL/i.test(text);
+        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+        const title = (lines.find((l) => l.length > 6 && !/^\d+[.,]\d+%$/.test(l)) || lines[0] || '').slice(0, 120);
+        out.push({
+          title,
+          price,
+          stock: stockMatch ? Number.parseInt(stockMatch[1], 10) : null,
+          distributor: isMixfarma ? 'Mixfarma - AL' : 'Outra distr.',
+          isMixfarma,
+          fullText: text,
+        });
+      }
+      return out;
+    });
+  }
+
+  // Filtra e ordena os resultados (priorizando Mixfarma - AL e maior aderencia)
+  const scored = results
+    .map((r) => ({
+      ...r,
+      hits:
+        rawEan.length === 13 && r.fullText.includes(rawEan)
+          ? 100
+          : scoreMercadoFarmaCandidate(item.termo_busca, `${r.title} ${r.fullText}`),
+    }))
+    .filter((r) => r.hits > 0 || results.length <= 5)
+    .sort((a, b) => {
+      if (Boolean(b.isMixfarma) !== Boolean(a.isMixfarma)) return b.isMixfarma ? 1 : -1;
+      if (b.hits !== a.hits) return b.hits - a.hits;
+      return a.price - b.price;
+    });
+
+  // Deduplica por titulo + distribuidora
+  const seen = new Set();
+  const topNormal = [];
+  for (const r of scored) {
+    const key = `${r.title}|${r.distributor}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    topNormal.push(r);
+    if (topNormal.length >= 5) break;
+  }
+
+  if (topNormal.length === 0 && matchingCombos.length === 0) {
+    return {
+      message: `⚠️ Nao encontrei "${item.termo_busca}" disponivel no Mercado Farma (${isMultilab ? 'MULTILAB' : 'EMS MARCAS'}).`,
+    };
+  }
+
+  const lines = [
+    `🌐 PREÇOS NO MERCADO FARMA (${isMultilab ? 'MULTILAB' : 'EMS MARCAS'}) — ${item.termo_busca}`,
+    '',
+  ];
+
+  if (topNormal.length > 0) {
+    lines.push('📋 Preço normal (Catálogo A-Z):');
+    topNormal.forEach((r, idx) => {
+      const estTxt = r.stock != null ? ` | EST: ${r.stock} un` : '';
+      lines.push(`${idx + 1}. ${r.title} [${r.distributor}] — ${fmt(r.price)}${estTxt}`);
+    });
+  }
+
+  if (matchingCombos.length > 0) {
+    lines.push('');
+    lines.push('🎁 COMBOS / PROMOÇÕES ENCONTRADOS:');
+    matchingCombos.forEach((c, idx) => {
+      lines.push(
+        `${idx + 1}. ${c.title} — ${fmt(c.price)}/un (mín: ${c.minQty} un | Combo: ${c.comboName})`
+      );
+    });
+    lines.push('');
+    lines.push('💬 Quer aproveitar algum desses combos/promoções no próximo pedido?');
+  }
+
+  return { message: lines.join('\n') };
 }
