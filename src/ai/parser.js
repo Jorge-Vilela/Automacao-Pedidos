@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { config } from '../config.js';
 import { findByEan, findExactEanForMercadoFarmaTerm } from '../data/eanCatalog.js';
-import { isBrandOrSimilarInNexfar, getActiveIngredientForSimilar } from '../data/nexfarCatalogIndex.js';
+import { isBrandOrSimilarInNexfar, getActiveIngredientForSimilar, resolveExactEanForLab } from '../data/nexfarCatalogIndex.js';
+import { STORE_TABLE_18, lookupNamedStore } from '../data/storeTable18.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MF_CATALOG_PATH = path.resolve(__dirname, '../data/mercadoFarmaCatalog.json');
@@ -52,6 +53,11 @@ const ORDER_SCHEMA = {
     cnpj: {
       type: Type.STRING,
       description: 'CNPJ do cliente, se mencionado. String vazia se nao informado.',
+    },
+    somente_laboratorio: {
+      type: Type.STRING,
+      description:
+        'Laboratorio unico escrito a mao no topo da folha (ex: "Neo Quimica", "Neo", "EMS", "Geolab") ou filtro "SO <LAB>". Padronize para nome oficial (ex: "NEO QUIMICA"). String vazia se nao houver trava de laboratorio unico.',
     },
     observacoes: {
       type: Type.STRING,
@@ -116,22 +122,34 @@ const SYSTEM_INSTRUCTION = `Voce e um assistente especialista em pedidos de repr
 Sua tarefa e extrair com maxima precisao os dados de um pedido enviado por uma farmacia/drogaria (em texto, foto ou audio).
 
 Regras obrigatorias:
-1. Extraia a razao social (SEMPRE sem acentos, ex: "Farmacia Simoes Ltda") e o CNPJ ou final de CNPJ (ex: "0001-78", "0001", "0002") se existir.
-   - Em fotos de planilhas/tabelas manuscritas, o cabecalho da coluna de quantidades (ao lado de "PRODUTOS") E O NOME DO CLIENTE:
-     * Se o cabecalho for "JIE", salve razao_social = "J I E".
-     * Se o cabecalho for "MEG 1" ou "MEG I", salve razao_social = "MEG" e cnpj = "0001".
-     * Se o cabecalho for "MEG 2" ou "MEG II", salve razao_social = "MEG" e cnpj = "0002".
-     * Para qualquer outro nome + numero de filial (ex: "Farmacia Simoes Ltda 0001-78"), separe razao_social sem acento e coloque o final do CNPJ no campo cnpj.
+1. Extraia a razao social (SEMPRE sem acentos, ex: "Farmacia Simoes Ltda") e o CNPJ ou final de CNPJ (ex: "16.527.291/0001-00", "0001-78") se existir.
+   - RELATORIOS "SUGESTAO DE COMPRAS" (folha impressa de sistema de farmacia com colunas Codigo, Descricao Produto, VMS, Est Loj, SUGEST, Correcao):
+     * A RAZAO SOCIAL REAL DA LOJA e SEMPRE o que aparece em **"Loja Destino:"** (geralmente circulado a caneta! Ex: "FARMACIA M A F OITICICA", "FARMACIA LUCENA LTDA - EP", "FARMACIA SANTA CLOTILDE", "FARMACIA MINIPRECO"). NAO use o cabecalho generico do canto superior esquerdo ("FARMACIA LUCENA LTDA EPP") quando "Loja Destino:" indicar outra loja!
+     * Se houver um nome de laboratorio escrito a mao no topo da folha (ex: "Neo Quimica", "NEO QUIMICA", "Neo", "EMS", "Geolab"), preencha somente_laboratorio com o nome oficial (ex: "NEO QUIMICA") e aplique esse laboratorio em todos os itens (exceto se algum item citar outro laboratorio).
+     * Leia SOMENTE as linhas que tem um NUMERO manuscrito na coluna da direita **"Correcao"** (ex: 3, 4, 2, 120, 1cx, 6cx).
+     * IGNORE completamente linhas onde "Correcao" tem apenas um traco ("-" ou "—"), esta em branco, ou linhas riscadas/tachadas na horizontal! NUNCA use a coluna "SUGEST" ou "Est Loj" como quantidade!
+     * Quando "Correcao" disser "1cx" ou "6cx", use quantidade = 1 ou 6.
+     * Leia tambem eventuais itens escritos a mao fora da tabela (no rodape ou margem da folha, ex: "04- magnostase c/12").
+   - RELATORIOS "FALTEIRO GERAL" (folha pautada com cabecalho "FALTEIRO GERAL" + nome da farmacia + CNPJ, e colunas ITEM e NECESSARIO):
+     * Extraia a razao social e o CNPJ do cabecalho (corrigindo erros de digitacao como "FAMARCIA" -> "FARMACIA LUCENA LTDA", CNPJ "16.527.291/0001-00").
+     * Leia cada linha manuscrita com a quantidade da coluna "NECESSARIO" (ex: "3 cx" -> 3, "12 unid" -> 12, "06" -> 6).
+     * Respeite o laboratorio escrito no final da linha quando houver (ex: Biolab, Uniao Quimica, Prati, Neo Quimica, Torrent).
+   - Em fotos de planilhas/tabelas manuscritas simples com 1 loja, o cabecalho da coluna de quantidades (ao lado de "PRODUTOS") E O NOME DO CLIENTE:
+     * JIE -> razao_social = "JIE (SANTO EDUARDO)", cnpj = "11.719.336/0001-25"
+     * MEG 1 / MEG I -> razao_social = "MEG 1 (JOAO DAVINO)", cnpj = "13.286.582/0001-66"
+     * LE -> razao_social = "LE (DEPUTADO JOSE LAGES)", cnpj = "15.045.542/0001-58"
+     * MEG 4 -> razao_social = "MEG 4 (MARIO DE GUSMAO)", cnpj = "13.286.582/0004-09"
+     * MEG 2 -> razao_social = "MEG 2 (AMELIA ROSA)", cnpj = "13.286.582/0002-47"
 2. Extraia cada medicamento com sua quantidade exata (em caixas/unidades).
-   - Em fotos de tabelas/planilhas, IGNORE completamente as linhas em que a celula de quantidade na coluna do cliente estiver EM BRANCO (so inclua itens que realmente tem quantidade escrita).
+   - Em fotos de tabelas/planilhas, IGNORE completamente as linhas em branco, riscadas ou com traco.
 3. Crie um "termo_busca" limpo para pesquisa direta no sistema (sem girias como "cx", "un", "manda", corrigindo erros comuns de digitacao como "clavulonato" -> "CLAVULANATO", mantendo principio ativo/marca, associacoes com "+", concentracao e forma farmaceutica como CP, GTS, XRP, LIQUIDO, SACHE, CREME, ADULTO, INFANTIL, DIA, NOITE).
-   - Se o cliente pedir "Generica Diprospan" ou "Dipropionato de Betametasona + Fosfato Dissodico de Betametasona", coloque termo_busca = "DIPROSPAN" e eh_principio_ativo = true (para buscar por DIPROSPAN e escolher o generico).
+   - Se o cliente pedir "Generica Diprospan" ou "Dipropionato de Betametasona + Fosfato Dissodico de Betametasona", coloque termo_busca = "DIPROSPAN" e eh_principio_ativo = true.
    - Se o cliente pedir "Loperamida cartela", coloque termo_busca = "LOPERAMIDA CARTELA 50X4" e eh_principio_ativo = true.
 4. Destino (SEPARACAO AUTOMATICA):
-   - Se a mensagem disser "SO NEO" / "SÓ NEO" / "SOMENTE NEO", coloque laboratorio = "NEO QUIMICA" em todos os itens (a menos que um item cite outro laboratorio) e remova "SO NEO" do nome do cliente.
-   - Use destino = "MERCADO_FARMA" quando o item for da linha EMS MARCAS (ex: cliente citou "EMS MARCAS"/"EMSMARCAS" ou produtos de marca da linha EMS Marcas como Allexofedrin, Emsexpector, Secrelise, A Saude da Mulher, Celergin) -> coloque laboratorio = "EMSMARCAS".
-   - Use destino = "MERCADO_FARMA" quando o item for da linha MULTILAB (ex: cliente citou "MULTILAB" ou produtos de marca da linha Multilab como Aleradina, Ampicilab, Antivirax, Aremaz, Benectrin, Benevran, Multigrip, Nimesilam) -> coloque laboratorio = "MULTILAB".
-   - Todos os outros itens (genericos comuns, Neo Quimica, Medley, Cimed, Geolab, Teuto, Globo, Pharlab, Sandoz, etc., ou quando nao for EMS Marcas nem Multilab) -> destino = "NEXFAR".
+   - Se a mensagem ou topo da folha disser "SO NEO" / "NEO QUIMICA" / "NEO", coloque somente_laboratorio = "NEO QUIMICA" e laboratorio = "NEO QUIMICA" em todos os itens do Nexfar.
+   - Use destino = "MERCADO_FARMA" quando o item for da linha EMS MARCAS (ex: Allexofedrin, Apevitin, Cystex, Emsexpector, Infralax, Naridrin, Secrelise, A Saude da Mulher, Celergin, etc.) -> laboratorio = "EMSMARCAS".
+   - Use destino = "MERCADO_FARMA" quando o item for da linha MULTILAB (ex: Aleradina, Ampicilab, Antivirax, Aremaz, Benectrin, Benevran, Multigrip, Nimesilam, Resfegripe, etc.) -> laboratorio = "MULTILAB".
+   - Todos os outros itens (genericos comuns, Neo Quimica, Medley, Cimed, Geolab, Teuto, Globo, Pharlab, Sandoz, Biolab, Uniao Quimica, Prati, Torrent, Ache, etc.) -> destino = "NEXFAR".
 5. NUNCA invente quantidade, dosagem ou cliente. Se algo estiver faltando, ilegivel ou duvidoso, marque ambiguo=true e explique em motivo_duvida.
 6. Se for audio, transcreva mentalmente com cuidado para nomes de medicamentos brasileiros.`;
 
@@ -211,11 +229,12 @@ const LAB_HINTS = [
   ['EMSMARCAS', /\b(EMS\s*MARCAS|EMSMARCAS)\b/i],
   ['MULTILAB', /\bMULTILAB\b/i],
   ['NEO QUIMICA', /\b(NEO\s*QUIMICA|NEO)\b/i],
-  ['ACHE', /\bACHE\b/i],
+  ['ACHE', /\b(ACHE|BIOSSINTETICA|BIOSINTETICA|BIO)\b/i],
   ['EMS', /\bEMS\b/i],
   ['CIFARMA', /\bCIFARMA\b/i],
   ['GERMED', /\bGERMED\b/i],
   ['VITAMEDIC', /\bVITAMEDIC\b/i],
+  ['RILEX', /\bRILEX\b/i],
   ['GEOLAB', /\bGEOLAB\b/i],
   ['SANDOZ', /\bSANDOZ\b/i],
   ['MEDLEY', /\bMEDLEY\b/i],
@@ -238,6 +257,7 @@ const ONLY_LAB_MAP = [
   ['PHARLAB', /^PHARLAB$/i],
   ['EUROFARMA', /^EUROFARMA$/i],
   ['GLOBO', /^GLOBO$/i],
+  ['ACHE', /^(ACHE|BIO|BIOSSINTETICA|BIOSINTETICA)$/i],
   ['BIOLAB', /^BIOLAB$/i],
 ];
 
@@ -311,8 +331,30 @@ export function parseTextOrderLocally(rawText) {
 
   if (razaoSocial.toUpperCase() === 'JIE') razaoSocial = 'J I E';
 
+  // Expande linhas com lista de sabores/fragrancias entre parenteses:
+  // ex: "12- Preservativos Rilex (menta, morango, uva, ...)" -> 1 item para cada sabor com a mesma quantidade!
+  const expandedSegments = [];
+  for (const rawSeg of itemSegments) {
+    const flavorListMatch = rawSeg.match(/^(.*?)\(([^)]*,[^)]*)\)(.*)$/);
+    if (flavorListMatch) {
+      const prefix = flavorListMatch[1].trim();
+      const suffix = flavorListMatch[3].trim();
+      const flavors = flavorListMatch[2]
+        .split(/[,;/]+/)
+        .map((f) => f.trim())
+        .filter(Boolean);
+      if (flavors.length >= 2) {
+        for (const fl of flavors) {
+          expandedSegments.push(`${prefix} ${fl}${suffix ? ` ${suffix}` : ''}`.replace(/\s+/g, ' ').trim());
+        }
+        continue;
+      }
+    }
+    expandedSegments.push(rawSeg);
+  }
+
   const itens = [];
-  for (const seg of itemSegments) {
+  for (const seg of expandedSegments) {
     let quantidade = 0;
     let body = seg;
 
@@ -341,7 +383,10 @@ export function parseTextOrderLocally(rawText) {
       .replace(/\bhctz\b/gi, 'HIDROCLOROTIAZIDA')
       .replace(/\bhidrocloratiazida\b/gi, 'HIDROCLOROTIAZIDA')
       .replace(/\bpropanolol\b/gi, 'PROPRANOLOL')
-      .replace(/\bclavulonato\b/gi, 'CLAVULANATO');
+      .replace(/\bclavulonato\b/gi, 'CLAVULANATO')
+      .replace(/\bpreservativos\b/gi, 'PRESERVATIVO')
+      .replace(/\btutti[\s-]*fruit[ti]?\b/gi, 'TUTTI FRUTTI')
+      .replace(/\blubrificad[ao]s?\b/gi, 'LUBRIFICADO');
 
     const bodyNoAccents = body.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     let laboratorio = '';
@@ -393,6 +438,17 @@ export function parseTextOrderLocally(rawText) {
     } else if (/\bIBUFLEX\b/i.test(upperBody) && /\bC\s*\/\s*4\b/i.test(upperBody)) {
       termoBusca = 'IBUFLEX 400MG C/40 CAPS';
       ean = '7896004747507';
+    } else if (/\bCONFIRA\b/i.test(upperBody)) {
+      if (/\b(PRATIC|PRATIK|COMPACT|CANETA|JATO)\b/i.test(upperBody)) {
+        termoBusca = 'TESTE GRAVIDEZ CONFIRA COMPACT (JATO DIRETO) - CANETA';
+        ean = '7898108640616';
+      } else if (/\bSEMANAS?\b/i.test(upperBody)) {
+        termoBusca = 'TESTE GRAVIDEZ CONFIRA SEMANAS';
+        ean = '7898108640258';
+      } else {
+        termoBusca = 'TESTE GRAVIDEZ CONFIRA TIRA+COLETOR C/1';
+        ean = '7898108640609';
+      }
     } else if (/^\s*(?:GEN(?:ERIC[OA])?\s+(?:D[OA]\s+)?)/i.test(upperBody) && !/\bDECONGEX\b/i.test(upperBody)) {
       // Se pediu "gen <similar>" / "generico do <similar>", consulta o principio ativo do similar no catalogo!
       const withoutGen = upperBody.replace(/^\s*GEN(?:ERIC[OA])?\s+(?:D[OA]\s+)?/i, '').trim();
@@ -400,6 +456,20 @@ export function parseTextOrderLocally(rawText) {
       if (activeIng) {
         const restDetails = withoutGen.replace(/^[A-ZÀ-ÿ]+/, '').trim();
         termoBusca = `${activeIng}${restDetails ? ` ${restDetails}` : ''}`.toUpperCase();
+      }
+    }
+
+    // Para Preservativo Rilex: trava laboratorio RILEX, busca pela fragrancia (padrao C/3) e resolve EAN exato!
+    if (laboratorio === 'RILEX' && /\bPRESERVATIVO\b/i.test(termoBusca)) {
+      const hasPack = /\bC\s*\/\s*\d+\b/i.test(termoBusca);
+      const searchWithPack = hasPack ? termoBusca : `${termoBusca} C/3`;
+      termoBusca = termoBusca.includes('RILEX') ? termoBusca : termoBusca.replace(/\bPRESERVATIVO\b/i, 'PRESERVATIVO RILEX');
+      const rilexMatch =
+        resolveExactEanForLab(`PRESERVATIVO RILEX ${searchWithPack.replace(/\bPRESERVATIVO\b|\bRILEX\b/gi, '').trim()}`, 'RILEX') ||
+        resolveExactEanForLab(termoBusca, 'RILEX');
+      if (rilexMatch?.ean) {
+        ean = rilexMatch.ean;
+        termoBusca = rilexMatch.nome;
       }
     }
 
@@ -429,6 +499,13 @@ export function parseTextOrderLocally(rawText) {
       ambiguo: quantidade <= 0,
       motivo_duvida: quantidade <= 0 ? 'Quantidade nao identificada' : '',
     });
+  }
+
+  if (!cnpj && razaoSocial) {
+    const knownNamed = lookupNamedStore(razaoSocial);
+    if (knownNamed) {
+      cnpj = knownNamed.cnpj;
+    }
   }
 
   return {
@@ -472,7 +549,7 @@ export async function parseOrder(input) {
 
   parts.push({ text: promptText });
 
-  return generateJsonWithRetry(() => ({
+  const rawOrder = await generateJsonWithRetry(() => ({
     contents: [{ role: 'user', parts }],
     config: {
       systemInstruction: SYSTEM_INSTRUCTION,
@@ -481,6 +558,97 @@ export async function parseOrder(input) {
       temperature: 0.1,
     },
   }));
+
+  return enrichGeminiOrder(rawOrder);
+}
+
+/**
+ * Aplica todas as regras locais (lojas conhecidas com CNPJ, EANs oficiais de Mercado Farma/Confira/Dormec/Ibuflex/Expec,
+ * BIO->ACHE, somente_laboratorio) sobre o resultado vindo do Gemini (fotos, audios, PDFs).
+ */
+function enrichGeminiOrder(order) {
+  if (!order || !Array.isArray(order.itens)) return order;
+
+  // Normaliza loja conhecida (JIE, MEG 1..4, LE, Farmacia Lucena, etc.) e preenche CNPJ salvo
+  const knownStore = lookupNamedStore(order.razao_social || '');
+  if (knownStore) {
+    order.razao_social = knownStore.razao_social;
+    if (!order.cnpj && knownStore.cnpj) {
+      order.cnpj = knownStore.cnpj;
+    }
+  }
+
+  let onlyLab = (order.somente_laboratorio || '').trim().toUpperCase();
+  if (/^NEO(\s+QUIMICA)?$/i.test(onlyLab)) onlyLab = 'NEO QUIMICA';
+  if (/^(BIO|BIOSINTETICA|BIOSSINTETICA)$/i.test(onlyLab)) onlyLab = 'ACHE';
+  order.somente_laboratorio = onlyLab;
+
+  order.itens = order.itens.map((it) => {
+    const combinedUpper = `${it.termo_busca || ''} ${it.nome_original || ''}`
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase();
+    let termoBusca = (it.termo_busca || '').trim().toUpperCase();
+    let laboratorio = (it.laboratorio || '').trim().toUpperCase();
+    if (/^(BIO|BIOSINTETICA|BIOSSINTETICA)$/i.test(laboratorio)) laboratorio = 'ACHE';
+    if (/^NEO$/i.test(laboratorio)) laboratorio = 'NEO QUIMICA';
+    let destino = it.destino || 'NEXFAR';
+    let ean = it.ean || '';
+
+    if (laboratorio === 'EMSMARCAS' || EMS_MARCAS_BRANDS.some((b) => combinedUpper.includes(b))) {
+      destino = 'MERCADO_FARMA';
+      laboratorio = 'EMSMARCAS';
+    } else if (laboratorio === 'MULTILAB' || MULTILAB_BRANDS.some((b) => combinedUpper.includes(b))) {
+      destino = 'MERCADO_FARMA';
+      laboratorio = 'MULTILAB';
+    }
+
+    if (/(?:GEN(?:ERICO)?\s+(?:DO\s+)?EXPEC|EXPEC\s+GEN(?:ERICO)?|OXOMEMAZ)/i.test(combinedUpper)) {
+      termoBusca = 'CLOR DE OXOME+IOD DE POT+BENZ DE SOD+GUAIFENESINA';
+      ean = '7896004796352';
+      destino = 'NEXFAR';
+    } else if (/\bDORMEC\b/i.test(combinedUpper) && !/\b500\b/.test(combinedUpper)) {
+      termoBusca = 'DORMEC INF C/200 CPRS';
+      ean = '7898179710065';
+    } else if (/\bIBUFLEX\b/i.test(combinedUpper) && /\bC\s*\/\s*4\b/i.test(combinedUpper)) {
+      termoBusca = 'IBUFLEX 400MG C/40 CAPS';
+      ean = '7896004747507';
+    } else if (/\bCONFIRA\b/i.test(combinedUpper)) {
+      if (/\b(PRATIC|PRATIK|COMPACT|CANETA|JATO)\b/i.test(combinedUpper)) {
+        termoBusca = 'TESTE GRAVIDEZ CONFIRA COMPACT (JATO DIRETO) - CANETA';
+        ean = '7898108640616';
+      } else if (/\bSEMANAS?\b/i.test(combinedUpper)) {
+        termoBusca = 'TESTE GRAVIDEZ CONFIRA SEMANAS';
+        ean = '7898108640258';
+      } else {
+        termoBusca = 'TESTE GRAVIDEZ CONFIRA TIRA+COLETOR C/1';
+        ean = '7898108640609';
+      }
+    }
+
+    if (destino === 'MERCADO_FARMA' && !ean) {
+      ean = findExactEanForMercadoFarmaTerm(termoBusca, laboratorio) || '';
+    }
+    if (onlyLab && !laboratorio && destino === 'NEXFAR') {
+      laboratorio = onlyLab;
+    }
+
+    const isKnownBrand =
+      Boolean(ean) ||
+      KNOWN_BRANDS.some((b) => combinedUpper.includes(b)) ||
+      isBrandOrSimilarInNexfar(termoBusca);
+
+    return {
+      ...it,
+      termo_busca: termoBusca,
+      laboratorio,
+      destino,
+      ean,
+      eh_principio_ativo: isKnownBrand ? false : Boolean(it.eh_principio_ativo),
+    };
+  });
+
+  return order;
 }
 
 /**
@@ -557,4 +725,183 @@ export async function parseCartChange(instruction) {
       temperature: 0.1,
     },
   }));
+}
+
+const GRID_18_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    eh_grade_18: {
+      type: Type.BOOLEAN,
+      description:
+        'true SOMENTE se a imagem for uma tabela/grade multi-lojas com coluna de produtos a esquerda (DESCRICAO ou PRODUTOS) e multiplas colunas de lojas (sejam numeradas de 1 a 18 OU nomeadas como JIE, MEG 1 / MEG I, LE, MEG 4, MEG 2, etc.). false se for foto de pedido de uma unica loja.',
+    },
+    lojas: {
+      type: Type.ARRAY,
+      description: 'Lista apenas das lojas/colunas que possuem pelo menos 1 item com quantidade preenchida.',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          numero_loja: {
+            type: Type.INTEGER,
+            description: 'Numero da coluna da loja (1 a 18) quando a grade for numerada. Use 0 se a coluna tiver nome/sigla (ex: JIE, MEG I, LE, MEG 4, MEG 2).',
+          },
+          nome_loja: {
+            type: Type.STRING,
+            description: 'Nome ou sigla da coluna da loja (ex: "JIE", "MEG 1", "MEG I", "LE", "MEG 4", "MEG 2"). String vazia se a grade for apenas numerada 1..18.',
+          },
+          cnpj: {
+            type: Type.STRING,
+            description: 'CNPJ completo da loja se estiver impresso na tabela de legenda no topo da folha (ex: "11.719.336/0001-25"). String vazia se nao estiver impresso.',
+          },
+          itens: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                descricao: {
+                  type: Type.STRING,
+                  description:
+                    'Nome completo do medicamento/produto na linha correspondente, ja resolvendo aspas/repeticao (" ou 11) com o nome da linha de cima.',
+                },
+                quantidade: {
+                  type: Type.INTEGER,
+                  description: 'Quantidade numerica inteira preenchida na celula daquela loja.',
+                },
+              },
+              required: ['descricao', 'quantidade'],
+            },
+          },
+        },
+        required: ['numero_loja', 'nome_loja', 'cnpj', 'itens'],
+      },
+    },
+  },
+  required: ['eh_grade_18', 'lojas'],
+};
+
+/**
+ * Detecta e extrai uma foto de grade multi-lojas:
+ * - Grade numerada 1 a 18 (SANTA ANITA, E L, ERICO, etc.)
+ * - Grade nomeada (ex: JIE, MEG 1 / MEG I, LE, MEG 4, MEG 2 com CNPJs)
+ * Retorna null se a foto NAO for uma grade multi-lojas (para seguir o fluxo normal de 1 pedido).
+ */
+export async function parseMultiStoreGridPhoto(mediaBuffer, mimeType = 'image/jpeg', caption = '') {
+  const promptLines = [
+    'Analise esta imagem com MUITA ATENCAO.',
+    '1. Primeiro verifique se ela e uma GRADE/TABELA MULTI-LOJAS com coluna de produtos (DESCRICAO ou PRODUTOS) a esquerda e VARIAS colunas de lojas (cada coluna e uma loja diferente):',
+    '   - Pode ser uma grade com colunas NUMERADAS de 1 a 18;',
+    '   - OU pode ser uma grade com colunas NOMEADAS (ex: JIE, MEG I / MEG 1, LE, MEG 4, MEG 2), geralmente com uma tabela de CNPJs no topo.',
+    '   - Se NAO for uma tabela multi-lojas (por exemplo, se for uma foto normal de 1 pedido de 1 cliente), retorne eh_grade_18=false e lojas=[].',
+    '2. Se FOR uma tabela multi-lojas:',
+    '   - Leia CADA linha de produto (inclusive linhas manuscritas logo abaixo da grade, alinhando cuidadosamente a coluna correta).',
+    '   - RESOLVA ASPAS DE REPETICAO: quando uma linha comecar com " ou ,, ou 11 (sinal de idem), substitua pelo nome base do produto da linha imediatamente acima (ex: linha acima "TADALA 20/4" e linha abaixo "\\" 5/28" -> "TADALAFILA 5MG C/28"; "TORSILAX C/10" e "\\" C/30" -> "TORSILAX C/30"; "NEOTOSS AD." e "\\" INF." -> "NEOTOSS INF"; "AMOXI LIQ." e "\\" COMP." -> "AMOXICILINA COMP").',
+    '   - IGNORE celulas vazias, riscos ou pontinhos sem numero.',
+    '   - Se a coluna for numerada (1..18), preencha numero_loja com o numero (1..18) e nome_loja="".',
+    '   - Se a coluna for nomeada (ex: JIE, MEG I, LE, MEG 4, MEG 2), preencha numero_loja=0, nome_loja com o cabecalho da coluna e cnpj com o CNPJ da legenda no topo (se houver).',
+    '   - Retorne apenas lojas que tenham pelo menos 1 item com quantidade > 0.',
+    '   - Mantenha fidelidade total a coluna correta de cada quantidade.',
+  ];
+
+  if (caption?.trim()) {
+    promptLines.push(`Observacao/legenda enviada junto com a foto: "${caption.trim()}"`);
+  }
+
+  const parsed = await generateJsonWithRetry(() => ({
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            inlineData: {
+              data: mediaBuffer.toString('base64'),
+              mimeType,
+            },
+          },
+          { text: promptLines.join('\n') },
+        ],
+      },
+    ],
+    config: {
+      systemInstruction:
+        'Voce e um especialista em leitura de planilhas/grades manuscritas de pedidos farmaceuticos no Brasil. ' +
+        'Leia as celulas com precisao milimetrica de coluna e nunca invente quantidades em celulas vazias.',
+      responseMimeType: 'application/json',
+      responseSchema: GRID_18_SCHEMA,
+      temperature: 0.1,
+    },
+  }));
+
+  if (!parsed?.eh_grade_18 || !Array.isArray(parsed.lojas) || parsed.lojas.length === 0) {
+    return null;
+  }
+
+  // Extrai eventual filtro de laboratorio da legenda (ex: "SÓ NEO", "SO EMS")
+  const captionText = (caption || '').trim();
+  const stores = [];
+
+  const validLojas = [...parsed.lojas].filter((l) => Array.isArray(l.itens) && l.itens.length > 0);
+  // Ordena grades numeradas 1..18 por numero; mantem ordem natural da tabela para grades nomeadas
+  const isNumberedGrid = validLojas.some((l) => Number.isInteger(l.numero_loja) && l.numero_loja >= 1 && l.numero_loja <= 18);
+  if (isNumberedGrid) {
+    validLojas.sort((a, b) => (a.numero_loja || 99) - (b.numero_loja || 99));
+  }
+
+  for (const loja of validLojas) {
+    let razaoSocial = '';
+    let cnpj = (loja.cnpj || '').trim();
+    let label = '';
+    let obsTag = '';
+    let storeNum = 0;
+
+    if (Number.isInteger(loja.numero_loja) && STORE_TABLE_18[loja.numero_loja]) {
+      const info = STORE_TABLE_18[loja.numero_loja];
+      storeNum = info.num;
+      razaoSocial = info.razao_social;
+      cnpj = info.cnpj || cnpj;
+      label = cnpj ? `#${info.num} ${razaoSocial} (${cnpj})` : `#${info.num} ${razaoSocial}`;
+      obsTag = `Grade 18 lojas — Coluna #${info.num}`;
+    } else if (loja.nome_loja?.trim()) {
+      const known = lookupNamedStore(loja.nome_loja);
+      if (known) {
+        razaoSocial = known.razao_social;
+        cnpj = known.cnpj || cnpj;
+        label = `${known.sigla} — ${known.bairro} (${cnpj})`;
+        obsTag = `Grade Rede — ${known.sigla} (busca por CNPJ)`;
+      } else {
+        razaoSocial = loja.nome_loja.trim().toUpperCase();
+        label = cnpj ? `${razaoSocial} (${cnpj})` : razaoSocial;
+        obsTag = `Grade Multi-Lojas — ${razaoSocial}`;
+      }
+    } else {
+      continue;
+    }
+
+    const headerLine = cnpj ? `${razaoSocial} ${cnpj}` : razaoSocial;
+    const itemLines = loja.itens
+      .filter((it) => it.descricao && Number(it.quantidade) > 0)
+      .map((it) => `${Number(it.quantidade)} ${it.descricao.trim()}`);
+
+    if (itemLines.length === 0) continue;
+
+    // Passa pelo parser local para aplicar 100% das regras (EANs, catalogo Nexfar, Mercado Farma, Geolab, Rilex, etc.)
+    const syntheticLines = [headerLine];
+    if (captionText) syntheticLines.push(captionText);
+    syntheticLines.push(...itemLines);
+
+    const order = parseTextOrderLocally(syntheticLines.join('\n'));
+    order.razao_social = razaoSocial;
+    if (cnpj) order.cnpj = cnpj;
+    order.observacoes = [obsTag, order.observacoes || ''].filter(Boolean).join(' | ');
+
+    if (order.itens.length > 0) {
+      stores.push({
+        num: storeNum,
+        label,
+        order,
+      });
+    }
+  }
+
+  if (stores.length === 0) return null;
+  return { eh_grade_18: true, stores };
 }

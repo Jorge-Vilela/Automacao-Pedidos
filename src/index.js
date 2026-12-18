@@ -1,6 +1,6 @@
 import { Bot, InlineKeyboard } from 'grammy';
 import { config, validateConfig } from './config.js';
-import { parseOrder, parseTextOrderLocally, reviseOrder, parseCartChange } from './ai/parser.js';
+import { parseOrder, parseTextOrderLocally, parseMultiStoreGridPhoto, reviseOrder, parseCartChange } from './ai/parser.js';
 import { parseSpreadsheetBuffer, parseDocxBuffer, tryParseGoogleUrl } from './ai/documentReader.js';
 import {
   savePendingOrder,
@@ -189,6 +189,55 @@ async function sendNexfarDecisions(ctx, decisions) {
   }
 }
 
+// Fila ativa de grade multi-lojas (1 a 18) por chat
+const gridQueues = new Map();
+
+function buildGridContinueKeyboard(chatId) {
+  const q = gridQueues.get(chatId);
+  if (!q) return undefined;
+  const nextIdx = q.index + 1;
+  if (nextIdx >= q.stores.length) return undefined;
+  const nextStore = q.stores[nextIdx];
+  return new InlineKeyboard()
+    .text(`➡️ Próxima loja (${nextIdx + 1}/${q.stores.length}): ${nextStore.label}`, 'grid_next')
+    .row()
+    .text('🛑 Encerrar grade', 'grid_cancel');
+}
+
+async function presentCurrentGridStore(ctx) {
+  const q = gridQueues.get(ctx.chat.id);
+  if (!q || q.index >= q.stores.length) {
+    gridQueues.delete(ctx.chat.id);
+    await ctx.reply('🎉 Todas as lojas da grade foram concluídas!');
+    return;
+  }
+
+  const entry = q.stores[q.index];
+  const record = savePendingOrder(ctx.chat.id, entry.order);
+  const kb = buildOrderKeyboard(record.id, entry.order);
+
+  if (q.index + 1 < q.stores.length) {
+    kb.row().text(`⏭️ Pular p/ próxima loja (${q.index + 2}/${q.stores.length})`, 'grid_next');
+  }
+  kb.row().text('🛑 Encerrar grade', 'grid_cancel');
+
+  const header = `📦 GRADE MULTI-LOJAS — Loja ${q.index + 1}/${q.stores.length} (${entry.label})\n\n`;
+  await ctx.reply(header + formatOrderSummary(entry.order), { reply_markup: kb });
+}
+
+async function startGridQueue(ctx, stores) {
+  gridQueues.set(ctx.chat.id, { stores, index: 0 });
+  const overview = [
+    `📋 GRADE MULTI-LOJAS DETECTADA (${stores.length} loja(s) com pedido):`,
+    '',
+    ...stores.map((s, idx) => `${idx + 1}. ${s.label} — ${s.order.itens.length} item(ns)`),
+    '',
+    '👇 Vou te mandando loja por loja para digitar e confirmar o pagamento!',
+  ].join('\n');
+  await ctx.reply(overview);
+  await presentCurrentGridStore(ctx);
+}
+
 async function handleParsedOrder(ctx, order) {
   const record = savePendingOrder(ctx.chat.id, order);
   await ctx.reply(formatOrderSummary(order), {
@@ -339,14 +388,25 @@ bot.on('message:photo', async (ctx) => {
     const photos = ctx.message.photo;
     const largest = photos[photos.length - 1];
     const buffer = await downloadTelegramFile(ctx, largest.file_id);
+    const caption = ctx.message.caption || '';
+
+    // Verifica primeiro se e uma foto da grade multi-lojas (1 a 18)
+    const grid = await parseMultiStoreGridPhoto(buffer, 'image/jpeg', caption);
+    if (grid?.eh_grade_18 && grid.stores?.length > 0) {
+      await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+      await startGridQueue(ctx, grid.stores);
+      return;
+    }
+
     const order = await parseOrder({
-      text: ctx.message.caption || '',
+      text: caption,
       mediaBuffer: buffer,
       mimeType: 'image/jpeg',
     });
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await handleParsedOrder(ctx, order);
   } catch (err) {
+    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(`Erro ao ler foto: ${err.message}`);
   }
 });
@@ -390,6 +450,12 @@ bot.on('message:document', async (ctx) => {
     } else if (/\.pdf$/i.test(fileName) || mime === 'application/pdf') {
       order = await parseOrder({ text: caption, mediaBuffer: buffer, mimeType: 'application/pdf' });
     } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(fileName)) {
+      const grid = await parseMultiStoreGridPhoto(buffer, mime || 'image/jpeg', caption);
+      if (grid?.eh_grade_18 && grid.stores?.length > 0) {
+        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        await startGridQueue(ctx, grid.stores);
+        return;
+      }
       order = await parseOrder({ text: caption, mediaBuffer: buffer, mimeType: mime || 'image/jpeg' });
     } else if (mime.startsWith('audio/') || /\.(ogg|mp3|m4a|wav|opus)$/i.test(fileName)) {
       order = await parseOrder({ text: caption, mediaBuffer: buffer, mimeType: mime || 'audio/ogg' });
@@ -622,7 +688,16 @@ bot.callbackQuery(/^payterm:(\d+)$/, async (ctx) => {
     const res = await selectTermAndSubmitNexfarOrder(chosenTerm);
     clearPaymentTerms(ctx.chat.id);
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
-    await ctx.reply(res.message);
+    const gridKb = buildGridContinueKeyboard(ctx.chat.id);
+    if (gridKb) {
+      await ctx.reply(res.message, { reply_markup: gridKb });
+    } else {
+      await ctx.reply(res.message);
+      if (gridQueues.has(ctx.chat.id)) {
+        gridQueues.delete(ctx.chat.id);
+        await ctx.reply('🎉 Última loja da grade finalizada! Todas as lojas foram concluídas.');
+      }
+    }
   } catch (err) {
     await ctx.reply(`Erro ao finalizar pedido: ${err.message}`);
   }
@@ -721,7 +796,12 @@ bot.callbackQuery('mf_send', async (ctx) => {
   try {
     const res = await confirmAndSendMercadoFarmaOrder();
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
-    await ctx.reply(res.message);
+    const gridKb = buildGridContinueKeyboard(ctx.chat.id);
+    if (gridKb) {
+      await ctx.reply(res.message, { reply_markup: gridKb });
+    } else {
+      await ctx.reply(res.message);
+    }
   } catch (err) {
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(`Erro ao enviar pedido no Mercado Farma: ${err.message}`);
@@ -732,6 +812,25 @@ bot.callbackQuery('mf_cancel', async (ctx) => {
   await ctx.answerCallbackQuery({ text: 'Envio cancelado.' }).catch(() => {});
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
   await ctx.reply('🛑 Envio cancelado. O pedido continua salvo no carrinho do Mercado Farma.');
+});
+
+bot.callbackQuery('grid_next', async (ctx) => {
+  const q = gridQueues.get(ctx.chat.id);
+  if (!q) {
+    await ctx.answerCallbackQuery({ text: 'Nenhuma grade ativa.' }).catch(() => {});
+    return;
+  }
+  await ctx.answerCallbackQuery({ text: 'Indo para próxima loja...' }).catch(() => {});
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+  q.index += 1;
+  await presentCurrentGridStore(ctx);
+});
+
+bot.callbackQuery('grid_cancel', async (ctx) => {
+  gridQueues.delete(ctx.chat.id);
+  await ctx.answerCallbackQuery({ text: 'Grade encerrada.' }).catch(() => {});
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+  await ctx.reply('🛑 Fila da grade multi-lojas encerrada.');
 });
 
 bot.callbackQuery(/^cancel:(.+)$/, async (ctx) => {
