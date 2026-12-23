@@ -971,7 +971,7 @@ function extractStrictConstraints(termoBusca) {
   const isResfegripe = /\bRESFEGRIP[EA]?\b/.test(norm);
   const isAgiigripDuo = /\bAG[IL]{1,2}GRIP\b/.test(norm);
   const isColegorico = norm.includes('COLEGORIC');
-  const wantDisplay = isColegorico && /\b(DISPLAY|1\s*X\s*12|CX|CAIXA)\b/.test(norm);
+  const wantDisplay = isColegorico && !/\b(CARTONAGEM|AVULSO|UNITARIO)\b/.test(norm);
   const isResfegripeHosp = isResfegripe && (/\b(C\s*10|HOSP|HOSPITALAR|20\s*X\s*10|C\s*200)\b/.test(norm) || /\bC\s*\/\s*10\b/i.test(termoBusca));
   const wantHospitalar25x4 =
     isResfegripeHosp ||
