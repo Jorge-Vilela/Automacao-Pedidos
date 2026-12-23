@@ -1,6 +1,14 @@
 import { Bot, InlineKeyboard } from 'grammy';
 import { config, validateConfig } from './config.js';
-import { parseOrder, parseTextOrderLocally, parseMultiStoreGridPhoto, reviseOrder, parseCartChange } from './ai/parser.js';
+import {
+  parseOrder,
+  parseTextOrderLocally,
+  parseMultiStoreGridPhoto,
+  parseMultiStoreText,
+  detectAmbiguousNumberedStores,
+  reviseOrder,
+  parseCartChange,
+} from './ai/parser.js';
 import { parseSpreadsheetBuffer, parseDocxBuffer, tryParseGoogleUrl } from './ai/documentReader.js';
 import {
   savePendingOrder,
@@ -153,6 +161,21 @@ async function sendNexfarDecisions(ctx, decisions) {
     const decKb = new InlineKeyboard();
     const labLabel = dec.lab ? ` [${dec.lab}]` : '';
 
+    if (dec.type === 'similar_fallback') {
+      const dLines = [
+        `🔄 SEM GENÉRICO EM ESTOQUE — ${dec.item.termo_busca} (Qtd: ${dec.item.quantidade})`,
+        `• Similar disponível: ${dec.matchedTitle}${labLabel} — ${fmt(dec.normalPrice)}/un`,
+        '',
+        'Quer colocar esse similar no carrinho?',
+      ];
+      decKb
+        .text(`✅ Sim, colocar similar (${dec.item.quantidade} un)`, `pricedec:${decId}:similar`)
+        .row()
+        .text('⏭️ Pular este item', `pricedec:${decId}:skip`);
+      await ctx.reply(dLines.join('\n'), { reply_markup: decKb });
+      continue;
+    }
+
     const dLines = [
       `💰 PROMOCOES / OFERTAS — ${dec.matchedTitle}${labLabel}`,
       `• Pedido original: ${dec.item.quantidade} un a ${fmt(dec.normalPrice)}`,
@@ -194,6 +217,60 @@ async function sendNexfarDecisions(ctx, decisions) {
 
 // Fila ativa de grade multi-lojas (1 a 18) por chat
 const gridQueues = new Map();
+
+// Escolhas pendentes de rede quando o pedido cita Loja 01..05 sem informar ERICO/EDIPO ou ROGERIO
+const pendingGroupChoices = new Map();
+
+function formatStoreOption(store) {
+  return store.cnpj ? `${store.razao_social} (${store.cnpj})` : `${store.razao_social} (sem CNPJ)`;
+}
+
+async function askStoreGroupChoice(ctx, text, ambiguity) {
+  const choiceId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  pendingGroupChoices.set(choiceId, { chatId: ctx.chat.id, text });
+
+  let lines;
+  if (ambiguity.nums.length === 1) {
+    const numStr = String(ambiguity.nums[0]).padStart(2, '0');
+    const erico = ambiguity.ericoStores[0];
+    const rogerio = ambiguity.rogerioStores[0];
+    lines = [
+      `🤔 A *Loja ${numStr}* é de qual rede?`,
+      '',
+      `• *ERICO/EDIPO:* ${formatStoreOption(erico)}`,
+      `• *ROGÉRIO:* ${formatStoreOption(rogerio)}`,
+    ];
+  } else {
+    const numList = ambiguity.nums.map((n) => String(n).padStart(2, '0')).join(', ');
+    lines = [
+      `🤔 As *Lojas ${numList}* são de qual rede?`,
+      '',
+      `*ERICO/EDIPO:*`,
+      ...ambiguity.ericoStores.map((s) => `  • Loja ${String(s.num).padStart(2, '0')}: ${formatStoreOption(s)}`),
+      '',
+      `*ROGÉRIO:*`,
+      ...ambiguity.rogerioStores.map((s) => `  • Loja ${String(s.num).padStart(2, '0')}: ${formatStoreOption(s)}`),
+    ];
+  }
+
+  const kb = new InlineKeyboard()
+    .text('🏪 ERICO / EDIPO', `storegrp:erico:${choiceId}`)
+    .text('🏪 ROGÉRIO', `storegrp:rogerio:${choiceId}`)
+    .row()
+    .text('❌ Cancelar', `storegrp:cancel:${choiceId}`);
+
+  await ctx.reply(lines.join('\n'), { parse_mode: 'Markdown', reply_markup: kb });
+}
+
+async function processTextWithStoreGroup(ctx, text, storeGroup) {
+  const multiText = parseMultiStoreText(text, { storeGroup });
+  if (multiText?.eh_grade_18 && multiText.stores?.length > 0) {
+    await startGridQueue(ctx, multiText.stores);
+    return;
+  }
+  const order = await parseOrder({ text, storeGroup });
+  await handleParsedOrder(ctx, order);
+}
 
 function buildGridContinueKeyboard(chatId) {
   const q = gridQueues.get(chatId);
@@ -506,7 +583,20 @@ bot.on('message:document', async (ctx) => {
       order = await parseDocxBuffer(buffer, caption);
     } else if (/\.txt$/i.test(fileName) || mime === 'text/plain') {
       const txt = buffer.toString('utf8').trim();
-      order = await parseOrder({ text: caption ? `${caption}\n${txt}` : txt });
+      const combinedTxt = caption ? `${caption}\n${txt}` : txt;
+      const ambiguity = detectAmbiguousNumberedStores(combinedTxt);
+      if (ambiguity) {
+        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        await askStoreGroupChoice(ctx, combinedTxt, ambiguity);
+        return;
+      }
+      const multiText = parseMultiStoreText(combinedTxt);
+      if (multiText?.eh_grade_18 && multiText.stores?.length > 0) {
+        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        await startGridQueue(ctx, multiText.stores);
+        return;
+      }
+      order = await parseOrder({ text: combinedTxt });
     } else if (/\.pdf$/i.test(fileName) || mime === 'application/pdf') {
       order = await parseOrder({ text: caption, mediaBuffer: buffer, mimeType: 'application/pdf' });
     } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(fileName)) {
@@ -538,6 +628,20 @@ bot.on('message:text', async (ctx) => {
   const statusMsg = await ctx.reply('🔎 Analisando pedido...');
   try {
     const googleOrder = await tryParseGoogleUrl(text);
+    if (!googleOrder) {
+      const ambiguity = detectAmbiguousNumberedStores(text);
+      if (ambiguity) {
+        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        await askStoreGroupChoice(ctx, text, ambiguity);
+        return;
+      }
+      const multiText = parseMultiStoreText(text);
+      if (multiText?.eh_grade_18 && multiText.stores?.length > 0) {
+        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        await startGridQueue(ctx, multiText.stores);
+        return;
+      }
+    }
     const order = googleOrder || (await parseOrder({ text }));
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await handleParsedOrder(ctx, order);
@@ -668,7 +772,7 @@ bot.callbackQuery(/^nexfar:(.+)$/, async (ctx) => {
   }
 });
 
-bot.callbackQuery(/^pricedec:([^:]+):(promo|bestcond|yellow|normal|skip)(?::(\d+))?$/, async (ctx) => {
+bot.callbackQuery(/^pricedec:([^:]+):(promo|bestcond|yellow|normal|similar|skip)(?::(\d+))?$/, async (ctx) => {
   const decId = ctx.match[1];
   const choice = ctx.match[2];
   const optionIdx = ctx.match[3] !== undefined ? Number(ctx.match[3]) : 0;
@@ -905,6 +1009,34 @@ bot.callbackQuery('grid_cancel', async (ctx) => {
   await ctx.answerCallbackQuery({ text: 'Grade encerrada.' }).catch(() => {});
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
   await ctx.reply('🛑 Fila da grade multi-lojas encerrada.');
+});
+
+bot.callbackQuery(/^storegrp:(erico|rogerio|cancel):(.+)$/, async (ctx) => {
+  const action = ctx.match[1];
+  const choiceId = ctx.match[2];
+  const pending = pendingGroupChoices.get(choiceId);
+
+  if (!pending || pending.chatId !== ctx.chat.id) {
+    await ctx.answerCallbackQuery({ text: 'Escolha expirada. Envie o pedido novamente.' }).catch(() => {});
+    return;
+  }
+
+  pendingGroupChoices.delete(choiceId);
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+
+  if (action === 'cancel') {
+    await ctx.answerCallbackQuery({ text: 'Cancelado.' }).catch(() => {});
+    await ctx.reply('🛑 Pedido cancelado.');
+    return;
+  }
+
+  const storeGroup = action === 'rogerio' ? 'ROGERIO' : 'ERICO_EDIPO';
+  await ctx.answerCallbackQuery({ text: 'Rede selecionada!' }).catch(() => {});
+  try {
+    await processTextWithStoreGroup(ctx, pending.text, storeGroup);
+  } catch (err) {
+    await ctx.reply(`Erro ao analisar pedido: ${err.message}`);
+  }
 });
 
 bot.callbackQuery(/^cancel:(.+)$/, async (ctx) => {

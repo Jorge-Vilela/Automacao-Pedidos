@@ -20,8 +20,8 @@ Bot privado no Telegram (`@NexfarBot`, travado para o seu ID do Telegram configu
 - **Principio ativo** -> filtra **apenas GENERICOS** (nao similares) e escolhe o **mais barato**, exibindo **`[LABORATORIO]`** e preco no resumo.
 - Trava obrigatoria de forma farmaceutica: `CP`/`CPRS` vs `GTS` vs `XRP`/`XPE`/`LIQUIDO` vs `SACHE` vs `CREME`, alem de `ADULTO` vs `INFANTIL` e `DIA` vs `NOITE`.
 - Regras especificas:
-  - **`Neolefrin Noite`** -> `NEOLEFRIN C/20 CPRS` (caixa azul, excluindo `DIA`).
-  - **`Generica Diprospan` / `Dipropionato + Fosfato Dissodico de Betametasona`** -> pesquisa **`DIPROSPAN`** e pega o generico mais barato.
+  - **`Neolefrin Noite`** -> sempre pesquisar pelo codigo EAN **`7896714265933`** (`NEOLEFRIN C/20 CPRS`).
+  - **`Gen / Generica Diprospan` / `Dipropionato + Fosfato Dissodico de Betametasona`** -> pesquisa **`DIPROSPAN`** e pega o generico mais barato **`C/1 AMP`** por padrao; so usa **`C/6 AMP`** se o pedido pedir explicitamente `gen diprospan c/6 amp` / `6 amp`.
   - **`Loperamida cartela`** -> pesquisa `"LOPERAMIDA"` e aceita apenas `50X4` / `C/200` (ou `25X4`/`HOSP`); se nao tiver estoque, ignora.
 
 ### 3. Promocao Azul (Rebaixa) e Quantidade Minima

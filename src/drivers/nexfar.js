@@ -2,7 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from '../config.js';
 import { getOrOpenPage } from './browser.js';
-import { resolveFromNexfarCatalog, resolveExactEanForLab } from '../data/nexfarCatalogIndex.js';
+import { resolveFromNexfarCatalog, resolveExactEanForLab, correctProductNameFromCatalog } from '../data/nexfarCatalogIndex.js';
+import { resolveClientFromStoreTable } from '../data/storeTable18.js';
 
 function stripAccents(str) {
   return (str || '')
@@ -15,6 +16,8 @@ function stripAccents(str) {
 function normalizeText(str) {
   return stripAccents(str)
     .toUpperCase()
+    // Junta separador de milhar (ex: "50.000UI" -> "50000UI", "7.000UI" -> "7000UI")
+    .replace(/(\d)\.(\d{3})\b/g, '$1$2')
     // Separa numero de unidade (ex: "100MG" -> "100 MG", "500ML" -> "500 ML")
     .replace(/(\d)([A-Z])/g, '$1 $2')
     .replace(/[^A-Z0-9\s]/g, ' ')
@@ -168,7 +171,7 @@ function buildClientSearchQueries(razaoClean, cnpjRaw, cnpjDigits) {
     .filter((w) => w.length >= 2 && !/^(DE|DA|DO|DOS|DAS|E|LTDA|ME|EPP|EIRELI|S\/A|SA)$/i.test(w));
 
   const queries = [];
-  const genericFirst = /^(FARMACIA|DROGARIA|COMERCIO|DISTRIBUIDORA|REDE)$/i;
+  const genericFirst = /^(FARMACIA|DROGARIA|COMERCIO|DISTRIBUIDORA|REDE|LOJA|LJ)$/i;
 
   if (words.length >= 1) {
     if (genericFirst.test(words[0]) && words.length >= 2) {
@@ -199,9 +202,10 @@ function buildClientSearchQueries(razaoClean, cnpjRaw, cnpjDigits) {
  * Seleciona o cliente no Nexfar, clica em "INICIAR PEDIDO" e trata o modal de notificacoes.
  */
 async function selectClientAndStartOrder(page, order) {
-  const cnpjRaw = (order.cnpj || '').trim();
+  const resolved = resolveClientFromStoreTable(order);
+  const cnpjRaw = (resolved.cnpj || '').trim();
   const cnpjDigits = cnpjRaw.replace(/\D/g, '');
-  let razaoClean = stripAccents(order.razao_social || '');
+  let razaoClean = stripAccents(resolved.razao_social || '');
 
   if (normalizeText(razaoClean) === 'JIE') {
     razaoClean = 'J I E';
@@ -445,19 +449,99 @@ function findMatchingCartItem(item, cartItems) {
     if (constraints.form && !matchesFormConstraint(c.titleNorm, constraints.form)) {
       continue;
     }
-    if (item.laboratorio) {
-      const labNorm = normalizeText(item.laboratorio);
-      if (!normalizeText(c.fullText).includes(labNorm)) continue;
+    if (item.laboratorio && !matchesLabName(c.lab, item.laboratorio, c.fullText)) {
+      continue;
     }
     return c;
   }
   return null;
 }
 
+function stripLabGroupSuffix(rawLab) {
+  return String(rawLab || '').replace(/\s*-\s*GRUPO\b.*$/i, '').trim();
+}
+
+function matchesLabName(candidateLab, requestedLab, fallbackText = '') {
+  const req = normalizeText(stripLabGroupSuffix(requestedLab));
+  if (!req) return true;
+  const primary = normalizeText(stripLabGroupSuffix(candidateLab));
+  if (primary) {
+    if (req.length <= 4) {
+      return new RegExp(`\\b${req}\\b`).test(primary);
+    }
+    return primary.includes(req);
+  }
+  const cleanFallback = normalizeText(String(fallbackText || '').replace(/\s*-\s*GRUPO\s+[A-Z0-9\s]+/gi, ' '));
+  if (req.length <= 4) {
+    return new RegExp(`\\b${req}\\b`).test(cleanFallback);
+  }
+  return cleanFallback.includes(req);
+}
+
 /**
  * Ativa "ESTOQUE DISPONIVEL" e ordenacao "Melhor Condicao" na tela de produtos
  * e retorna o estado de filtro/ordenacao gerado na URL para reutilizar em cada busca.
  */
+async function setSidebarManufacturerFilter(page, manufacturerName, shouldCheck) {
+  if (!manufacturerName) return false;
+  try {
+    const labNorm = normalizeText(manufacturerName);
+    const toggleLabel = async () =>
+      page.evaluate(
+        ({ targetLab, wantChecked }) => {
+          const labels = Array.from(document.querySelectorAll('label'));
+          const match = labels.find((l) => {
+            const t = (l.innerText || '')
+              .replace(/\s*-\s*GRUPO\b.*$/i, '')
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .toUpperCase()
+              .trim();
+            if (!t || t.length >= 40 || !l.querySelector('input[type="checkbox"]')) return false;
+            return targetLab.length <= 4 ? new RegExp(`\\b${targetLab}\\b`).test(t) : t.includes(targetLab);
+          });
+          if (!match) return { found: false, changed: false };
+          const cb = match.querySelector('input[type="checkbox"]');
+          if (!cb) return { found: false, changed: false };
+          if (Boolean(cb.checked) !== Boolean(wantChecked)) {
+            match.click();
+            return { found: true, changed: true };
+          }
+          return { found: true, changed: false };
+        },
+        { targetLab: labNorm, wantChecked: shouldCheck }
+      );
+
+    // Tenta localizar diretamente antes de digitar no campo de busca de fabricantes
+    let res = await toggleLabel();
+    const fabInput = page.locator('input[placeholder*="Pesquisar"]').last();
+    const hasFabInput = await fabInput.isVisible({ timeout: 2000 }).catch(() => false);
+
+    if (!res.found && hasFabInput) {
+      await fabInput.scrollIntoViewIfNeeded();
+      await fabInput.click();
+      await fabInput.fill('');
+      await fabInput.fill(manufacturerName.toLowerCase());
+      await page.waitForTimeout(900);
+      res = await toggleLabel();
+    }
+
+    if (res.changed) {
+      await page.waitForTimeout(1000);
+    }
+
+    // Ao destravar o fabricante, limpa tambem o campo de busca da lateral direita
+    if (!shouldCheck && hasFabInput) {
+      await fabInput.fill('').catch(() => {});
+      await page.waitForTimeout(400);
+    }
+
+    return res.found;
+  } catch {
+    return false;
+  }
+}
+
 async function applyCatalogFilters(page, onlyManufacturer = '') {
   // 1. Marca o filtro "ESTOQUE DISPONIVEL" na lateral direita
   try {
@@ -490,11 +574,13 @@ async function applyCatalogFilters(page, onlyManufacturer = '') {
           const labels = Array.from(document.querySelectorAll('label'));
           const match = labels.find((l) => {
             const t = (l.innerText || '')
+              .replace(/\s*-\s*GRUPO\b.*$/i, '')
               .normalize('NFD')
               .replace(/[\u0300-\u036f]/g, '')
               .toUpperCase()
               .trim();
-            return t && t.length < 40 && t.includes(targetLab) && l.querySelector('input[type="checkbox"]');
+            if (!t || t.length >= 40 || !l.querySelector('input[type="checkbox"]')) return false;
+            return targetLab.length <= 4 ? new RegExp(`\\b${targetLab}\\b`).test(t) : t.includes(targetLab);
           });
           if (!match) return false;
           const cb = match.querySelector('input[type="checkbox"]');
@@ -584,8 +670,17 @@ const COMBO_ABBREV_MAP = {
   OXIDO: 'OXIDO',
 };
 
+const COMBO_SALT_SKIP = new Set([
+  'ENANTATO', 'ENAN', 'VALERATO', 'VAL', 'ACETATO', 'ACETOFENIDA',
+  'CLORIDRATO', 'CLOR', 'MALEATO', 'MAL', 'SULFATO', 'SULFOMATO', 'SULFAT', 'SULF',
+  'DIPROPIONATO', 'DIPRO', 'DIPR', 'FOSFATO', 'FOSF', 'BESILATO', 'SUCCINATO',
+  'TARTARATO', 'MESILATO', 'HEMIFUMARATO', 'BROMIDRATO', 'PROPIONATO',
+  'NITRATO', 'ACIDO', 'DISSODICO', 'SODICO', 'POTASSICO', 'DE', 'DA', 'DO', 'COM', 'EM',
+]);
+
 function expandComboPart(part) {
-  const w = normalizeText(part).split(' ').find((t) => /^[A-Z]{3,}$/.test(t)) || '';
+  const words = normalizeText(part).split(' ').filter((t) => /^[A-Z]{3,}$/.test(t));
+  const w = words.find((t) => !COMBO_SALT_SKIP.has(t)) || words[0] || '';
   return COMBO_ABBREV_MAP[w] || w;
 }
 
@@ -593,8 +688,75 @@ function buildSearchQueries(termoBusca) {
   const raw = (termoBusca || '').trim();
   const norm = normalizeText(raw);
 
-  // Apelidos especiais que no Nexfar so aparecem por termo especifico
-  if (norm.includes('DIPROSPAN') || (norm.includes('BETAMETASONA') && norm.includes('DIPROPIONATO'))) {
+  // Apelidos especiais que no Nexfar so aparecem por termo/EAN especifico
+  if (norm.includes('NEOLEFRIN') && /\bNOITE\b/.test(norm)) {
+    return ['7896714265933'];
+  }
+  if (norm.includes('COLIRIO TEUTO')) {
+    return ['7896112141655', 'COLIRIO TEUTO'];
+  }
+  if (norm.includes('COLEGORIC')) {
+    return ['COLEGORICO'];
+  }
+  if (norm.includes('CICLOPIROX')) {
+    return ['CICLOPIROX'];
+  }
+  if (norm.includes('DIETILAMON')) {
+    return ['DIETILAMONIO'];
+  }
+  if (norm.includes('HISTAMIN')) {
+    return ['HISTAMIN'];
+  }
+  if (norm.includes('DORONA')) {
+    return ['DORONA'];
+  }
+  if (norm.includes('VALERATO') && norm.includes('BETAMETASONA')) {
+    return ['VALERATO'];
+  }
+  if (norm.includes('ASSEPTCARE')) {
+    return ['ASSEPTCARE'];
+  }
+  if (norm.includes('ACEBROFILINA')) {
+    return ['ACEBROFILINA'];
+  }
+  if (norm.includes('AZITROMICINA')) {
+    return ['AZITROMICINA'];
+  }
+  if (norm.includes('DIPIRONA') && /\b(10|20|100)\s*ML\b/.test(norm)) {
+    return ['DIPIRONA'];
+  }
+  if (/\bRESFEGRIP[EA]?\b/.test(norm)) {
+    return ['RESFEGRIPE'];
+  }
+  if (/\bAG[IL]{1,2}GRIP\b/.test(norm)) {
+    return ['AGIIGRIP DUO'];
+  }
+  if (/\b(VITAMINA\s+D(?:\s*3)?|VIT\s+D(?:\s*3)?|COLECALCIFEROL|D\s*3)\b/.test(norm)) {
+    return ['D3'];
+  }
+  if (/\bOLMESA(?:RTANA)?\b/.test(norm)) {
+    return ['OLMESARTANA'];
+  }
+  if (norm.includes('ATORVASTATINA')) {
+    return ['ATORVASTATINA'];
+  }
+  if (norm.includes('NORETIST')) {
+    return ['NORETIST', 'NORETISTERONA'];
+  }
+  const isDiprospanQuery =
+    norm.includes('DIPROSPAN') ||
+    (/\bBETA(?:METASONA)?\b/.test(norm) &&
+      (/\bDIPROPIONATO\b/.test(norm) ||
+        /\bFOSFATO\b/.test(norm) ||
+        /\bBETA(?:METASONA)?\s*\+\s*BETA(?:METASONA)?\b/.test(raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase()) ||
+        /\b(INJ|INJETAVEL|AMP|AMPOLA)\b/.test(norm)) &&
+      !norm.includes('CETOCONAZOL') &&
+      !norm.includes('NEOMICIN') &&
+      !norm.includes('GENTAMICIN') &&
+      !norm.includes('SALICIL') &&
+      !norm.includes('VALERATO') &&
+      !/\b(CREME|CR|POMADA|POM|GEL|TOPICO|DERMAT|CAPILAR)\b/.test(norm));
+  if (isDiprospanQuery) {
     return ['DIPROSPAN'];
   }
   if (norm.includes('NEO BRASIL')) {
@@ -603,7 +765,16 @@ function buildSearchQueries(termoBusca) {
   if (norm.includes('NEO FOLICO') || norm === 'FOLICO') {
     return ['FOLICO'];
   }
-  if (norm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm)) {
+  if (norm.includes('NEOGERMINA')) {
+    return ['NEOGERMINA'];
+  }
+  if (norm.includes('NEOPIRIDIN')) {
+    return ['NEOPIRIDIN'];
+  }
+  if (norm.includes('RIFOTRAT') || norm.includes('RIFORTRAT')) {
+    return ['RIFOTRAT'];
+  }
+  if (norm.includes('DECONGEX') || /\b(BRONF|BROMF|BROFEN|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm)) {
     return ['DECONGEX'];
   }
   if (/\bAMOX/.test(norm) && /\bCLAV/.test(norm)) {
@@ -615,7 +786,11 @@ function buildSearchQueries(termoBusca) {
   if (hasCombo) {
     const parts = raw.split('+').map(expandComboPart).filter(Boolean);
     const queries = [];
-    // Pesquisa primeiro pelo primeiro nome expandido (ex: "CETOCONAZOL", "DEXCLORFENIRAMINA")
+    // Se tiver NEOMICINA na associacao (ex: CETO+BETA+NEOM), pesquisa "NEOM" primeiro (poucos resultados e direto no alvo)
+    if (parts.includes('NEOMICINA')) {
+      queries.push('NEOM');
+    }
+    // Pesquisa pelo primeiro nome expandido (ex: "CETOCONAZOL", "DEXCLORFENIRAMINA")
     if (parts.length >= 1) {
       queries.push(parts[0]);
     }
@@ -637,6 +812,12 @@ function buildSearchQueries(termoBusca) {
     return [`NEO ${words[1]}`, words[1]];
   }
   const mainWord = words.find((w) => w.length >= 4 && !saltPrefixes.has(w)) || words[0] || raw.split(/\s+/)[0] || raw;
+  if (/\b(CREME|CR)\b/.test(norm) && mainWord !== 'CREME') {
+    return [`${mainWord} CR`, mainWord];
+  }
+  if (/\b(POMADA|POM)\b/.test(norm) && mainWord !== 'POMADA') {
+    return [`${mainWord} POM`, mainWord];
+  }
   return [mainWord];
 }
 
@@ -658,25 +839,98 @@ function extractStrictConstraints(termoBusca) {
     }
   }
 
-  const isDiprospan = norm.includes('DIPROSPAN') || (norm.includes('BETAMETASONA') && norm.includes('DIPROPIONATO'));
-  const isDecongex = norm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm);
+  const rawUpFull = stripAccents(termoBusca || '').toUpperCase();
+  const isDiprospan =
+    norm.includes('DIPROSPAN') ||
+    (/\bBETA(?:METASONA)?\b/.test(norm) &&
+      (/\bDIPROPIONATO\b/.test(norm) ||
+        /\bFOSFATO\b/.test(norm) ||
+        /\bBETA(?:METASONA)?\s*\+\s*BETA(?:METASONA)?\b/.test(rawUpFull) ||
+        /\b(INJ|INJETAVEL|AMP|AMPOLA)\b/.test(norm)) &&
+      !norm.includes('CETOCONAZOL') &&
+      !norm.includes('NEOMICIN') &&
+      !norm.includes('GENTAMICIN') &&
+      !norm.includes('SALICIL') &&
+      !norm.includes('VALERATO') &&
+      !/\b(CREME|CR|POMADA|POM|GEL|TOPICO|DERMAT|CAPILAR)\b/.test(norm));
+  const isHistamin = norm.includes('HISTAMIN');
+  const isDorona = norm.includes('DORONA');
+  const isAsseptcare = norm.includes('ASSEPTCARE');
+  const isAcebrofilina = norm.includes('ACEBROFILINA');
+  const isDipironaMl = norm.includes('DIPIRONA') && /\b(10|20|100)\s*ML\b/.test(norm);
+  const isAzitromicinaSusp =
+    /\bAZITROMICINA\b/.test(norm) &&
+    (/\b(600|900|1500)\b/.test(norm) || /\b(SUSP|SUSPENSAO|SUS|LIQ|PO)\b/.test(norm));
+  const isValeratoBeta = norm.includes('VALERATO') && norm.includes('BETAMETASONA');
+  const isNeogermina = norm.includes('NEOGERMINA');
+  const isNeopiridin = norm.includes('NEOPIRIDIN');
+  const isRifotrat = norm.includes('RIFOTRAT') || norm.includes('RIFORTRAT');
+  const isDecongex = norm.includes('DECONGEX') || /\b(BRONF|BROMF|BROFEN|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(norm);
   const isAmoxClav = /\bAMOX/.test(norm) && /\bCLAV/.test(norm);
+  const isOlmesartana = /\bOLMESA(?:RTANA)?\b/.test(norm);
+  const isOlmesartanaCombo =
+    isOlmesartana &&
+    (termoBusca.includes('+') || /\b(HCTZ|HIDRO|HIDROCLOROTIAZIDA|ANLO|ANLODIPINO)\b/.test(norm));
+
+  // Dosagens em associacoes de Olmesartana (ex: "20/12,5", "40+12,5mg", "40/25", "20/5", "40+10mg")
+  const olmesartanaDosageRegexes = [];
+  if (isOlmesartanaCombo) {
+    const rawUp = stripAccents(termoBusca).toUpperCase();
+    // 1o numero: 20 ou 40
+    if (/\b40\b/.test(norm)) olmesartanaDosageRegexes.push(/\b40\b/);
+    else if (/\b20\b/.test(norm)) olmesartanaDosageRegexes.push(/\b20\b/);
+    // 2o numero: 12,5 | 25 | 10 | 5 (sem confundir 5 com 12,5 ou 25)
+    if (/12[.,\s]+5\b/.test(rawUp) || /\b12\s+5\b/.test(norm)) {
+      olmesartanaDosageRegexes.push(/\b12\s+5\b/);
+    } else if (/\b25\b/.test(norm)) {
+      olmesartanaDosageRegexes.push(/\b25\b/);
+    } else if (/\b10\b/.test(norm)) {
+      olmesartanaDosageRegexes.push(/\b10\b/);
+    } else if (/(?:[+/]\s*5\b|\b5\s*MG\b|\b5\b)/.test(rawUp)) {
+      olmesartanaDosageRegexes.push(/(?<!\b12\s)\b5\b/);
+    }
+  }
+  const olmesartanaPartner = isOlmesartanaCombo
+    ? /\b(ANLO|ANLODIPINO)\b/.test(norm)
+      ? 'ANLO'
+      : /\b(HCTZ|HIDRO|HIDROCLOROTIAZIDA)\b/.test(norm)
+        ? 'HCTZ'
+        : null
+    : null;
 
   // Se for associacao com "+" (ou amoxicilina+clavulanato mesmo sem "+"), exige prefixo (4 letras) de CADA componente
   const comboParts = isAmoxClav
     ? ['AMOXICILINA', 'CLAVULANATO']
-    : !isDiprospan && !isDecongex && termoBusca.includes('+')
+    : !isDiprospan && !isDecongex && !isDorona && !isOlmesartanaCombo && termoBusca.includes('+')
       ? termoBusca.split('+').map(expandComboPart).filter(Boolean)
       : [];
   const comboPrefixes = comboParts.map((w) => w.slice(0, 4));
 
   // Forma farmaceutica
   let form = null;
-  if (/\b(GTS|GOTA|GOTAS)\b/.test(norm)) form = 'GOTAS';
-  else if (/\b(XRP|XPE|XAROPE|LIQUIDO|LIQ|SOLUCAO|SOL|SUSPENSAO|SUSP)\b/.test(norm)) form = 'XAROPE';
+  if (norm.includes('CICLOPIROX') && /\b(SOL|SOLUCAO|15\s*ML|TOPICA|GTS|GOTAS)\b/.test(norm)) form = 'CICLOPIROX_SOL';
+  else if (isNeogermina && /\b(FLACONETE|FLACONETES|FR|5\s*ML|SUSP|2\s*BI|4\s*BI|BILH)\b/.test(norm)) form = 'NEOGERMINA_FR';
+  else if (isNeogermina && /\b(CAP|CAPS|CAPSULA|CAPSULAS|FLORA)\b/.test(norm)) form = 'COMPRIMIDO';
+  else if (isNeopiridin && /\bSPRAY\b/.test(norm)) form = 'SPRAY';
+  else if (isNeopiridin && /\b(PAST|PASTILHA|PASTILHAS|C\s*12)\b/.test(norm)) form = 'PASTILHA';
+  else if (isValeratoBeta && /\b(CAPILAR|SOL|SOLUCAO|50\s*ML)\b/.test(norm)) form = 'CAPILAR';
+  else if (/\b(COL|COLIRIO|OFT|OFTALMICO)\b/.test(norm)) form = 'COLIRIO';
+  else if (/\b(GTS|GOT|GOTA|GOTAS)\b/.test(norm)) form = 'GOTAS';
+  else if (/\b(XRP|XPE|XP|XAROPE|LIQUIDO|LIQ|SOLUCAO|SOL|SUSPENSAO|SUSP|SUS)\b/.test(norm)) form = 'XAROPE';
   else if (/\b(SACHE|SACHES|PO)\b/.test(norm)) form = 'SACHE';
-  else if (/\b(CREME|POMADA|POM|GEL)\b/.test(norm)) form = 'TOPICO';
+  else if (/\b(CREME|CR)\b/.test(norm)) form = 'CREME';
+  else if (/\b(POMADA|POM)\b/.test(norm)) form = 'POMADA';
+  else if (/\bGEL\b/.test(norm)) form = 'GEL';
+  else if (/\b(INJ|INJETAVEL|AMP|AMPOLA|AMPOLAS)\b/.test(norm)) form = 'INJETAVEL';
   else if (/\b(CP|COMP|COMPRIMIDO|COMPRIMIDOS|CPRS|CAP|CAPS|CAPSULA|CAPSULAS)\b/.test(norm)) form = 'COMPRIMIDO';
+
+  // Azitromicina 200mg/5ml (suspensao pediatrica): no Nexfar vem como 600MG / 900MG / 1500MG SUSP (padrao 600MG)
+  if (/\bAZITROMICINA\b/.test(norm) && dosageMatches.includes('200') && dosageMatches.includes('5')) {
+    form = 'XAROPE';
+    const filtered = dosageMatches.filter((d) => d !== '200' && d !== '5');
+    dosageMatches.length = 0;
+    dosageMatches.push(...(filtered.length > 0 ? filtered : ['600']));
+  }
 
   // Regra especifica Decongex / Bronfeniramina+Fenilefrina:
   // C/12 = comprimido, 20ML = gotas/gts, 120ML = xarope/xrp
@@ -688,13 +942,44 @@ function extractStrictConstraints(termoBusca) {
     }
   }
 
-  // Variantes especificas (NOITE vs DIA, ADULTO vs INFANTIL, CARTELA/HOSPITALAR 25X4)
+  // Dipirona em ML (10ml, 20ml, 100ml): foca na dosagem em ML (500mg/ml e padrao e as vezes nao vem igual no titulo)
+  if (isDipironaMl) {
+    const mlOnly = [...norm.matchAll(/\b(10|20|100)\s*ML\b/g)].map((m) => m[1]);
+    if (mlOnly.length > 0) {
+      dosageMatches.length = 0;
+      dosageMatches.push(...mlOnly);
+    }
+  }
+
+  // Acebrofilina: Adulto = 50mg/5ml OU 10mg/ml (mesmo xarope!), Infantil = 25mg/5ml OU 5mg/ml
+  let acebroType = null;
+  if (isAcebrofilina) {
+    if (/\b(INF|INFANTIL|PED|PEDIATRICO|25|5)\b/.test(norm) && !/\b(50|AD|ADT|ADULTO)\b/.test(norm)) {
+      acebroType = 'INF';
+    } else if (/\b(AD|ADT|ADULTO|50|10)\b/.test(norm)) {
+      acebroType = 'AD';
+    }
+    // Remove 50/10/25/5/120 da trava rigida de dosagem (cada lab cadastra 10MG ou 50MG pro mesmo xarope adulto!)
+    dosageMatches.length = 0;
+  }
+
+  // Variantes especificas (NOITE vs DIA, ADULTO vs INFANTIL, CARTELA/HOSPITALAR 25X4/20X10/25X6, DISPLAY)
   const wantNoite = /\bNOITE\b/.test(norm);
   const wantDia = /\bDIA\b/.test(norm);
-  const wantAdulto = /\b(ADULTO|ADT)\b/.test(norm);
+  const wantAdulto = /\b(ADULTO|ADT|AD)\b/.test(norm);
   const wantInfantil = /\b(INFANTIL|INF|PEDIATRICO|PED)\b/.test(norm);
+  const isResfegripe = /\bRESFEGRIP[EA]?\b/.test(norm);
+  const isAgiigripDuo = /\bAG[IL]{1,2}GRIP\b/.test(norm);
+  const isColegorico = norm.includes('COLEGORIC');
+  const wantDisplay = isColegorico && /\b(DISPLAY|1\s*X\s*12|CX|CAIXA)\b/.test(norm);
+  const isResfegripeHosp = isResfegripe && (/\b(C\s*10|HOSP|HOSPITALAR|20\s*X\s*10|C\s*200)\b/.test(norm) || /\bC\s*\/\s*10\b/i.test(termoBusca));
   const wantHospitalar25x4 =
-    /\b(CARTELA|HOSPITALAR|HOSP)\b/.test(norm) || /\b(50|25)\s*X\s*4\b/.test(norm) || /\bC\s*200\b/.test(norm);
+    isResfegripeHosp ||
+    /\b(CARTELA|HOSPITALAR|HOSP)\b/.test(norm) ||
+    /\b(50|25)\s*X\s*4\b/.test(norm) ||
+    /\b20\s*X\s*10\b/.test(norm) ||
+    /\b25\s*X\s*6\b/.test(norm) ||
+    /\bC\s*(?:150|200)\b/.test(norm);
   const isNeolefrinNoite = norm.includes('NEOLEFRIN') && wantNoite;
 
   // Regra especifica Ciprofloxacino: sempre 500mg c/14 cprs (a menos que peca outra qtd de cprs ou colirio/oftalmico)
@@ -710,29 +995,48 @@ function extractStrictConstraints(termoBusca) {
   const explicitPack =
     termoBusca.match(/\bC\s*\/\s*(\d{1,3})\b/i) ||
     norm.match(/\b(?:C|COM)\s+(\d{1,3})\b/);
-  const implicitPack = norm.match(/\b(\d{1,2})\s*(?:CP|CPR|CPRS|COMP|COMPRIMIDO|COMPRIMIDOS|CAP|CAPS|CAPSULA|CAPSULAS)\b/);
+  const implicitPack = norm.match(/\b(\d{1,2})\s*(?:CP|CPR|CPRS|COMP|COMPRIMIDO|COMPRIMIDOS|CAP|CAPS|CAPSULA|CAPSULAS|AMP|AMPOLA|AMPOLAS)\b/);
   const implicitNum = implicitPack ? Number.parseInt(implicitPack[1], 10) : 0;
   const packCount = explicitPack
     ? explicitPack[1]
     : implicitPack && implicitNum > 0 && implicitNum <= 60
       ? implicitPack[1]
-      : isDecongex && form === 'COMPRIMIDO'
-        ? '12'
-        : isCiproDefault
-          ? '14'
-          : null;
+      : isDiprospan
+        ? '1'
+        : isDecongex && form === 'COMPRIMIDO'
+          ? '12'
+          : isCiproDefault
+            ? '14'
+            : null;
 
   return {
-    dosages: [...new Set(dosageMatches)],
+    dosages: isOlmesartanaCombo || isHistamin || isDorona || isAsseptcare || isAcebrofilina || isNeogermina || isNeopiridin || isRifotrat ? [] : [...new Set(dosageMatches)],
+    olmesartanaDosageRegexes,
+    isOlmesartanaCombo,
+    olmesartanaPartner,
     comboPrefixes: [...new Set(comboPrefixes)],
-    isCombo: isAmoxClav || (!isDiprospan && !isDecongex && termoBusca.includes('+')),
-    form: isNeolefrinNoite ? 'COMPRIMIDO' : form,
+    isCombo: isAmoxClav || (!isDiprospan && !isDecongex && !isDorona && !isOlmesartanaCombo && termoBusca.includes('+')),
+    isDiprospan,
+    isHistamin,
+    isDorona,
+    isAsseptcare,
+    isAcebrofilina,
+    acebroType,
+    isAzitromicinaSusp,
+    isValeratoBeta,
+    isNeogermina,
+    isNeopiridin,
+    isRifotrat,
+    form: isNeolefrinNoite ? 'COMPRIMIDO' : isAsseptcare || isRifotrat ? null : form,
     packCount,
     wantNoite,
     wantDia,
     wantAdulto,
     wantInfantil,
     wantHospitalar25x4,
+    wantDisplay,
+    isColegorico,
+    isAgiigripDuo,
     isNeolefrinNoite,
   };
 }
@@ -752,20 +1056,49 @@ function matchesFormConstraint(titleNorm, form) {
   }
   if (form === 'GOTAS') {
     return (
-      /\b(GTS|GOTA|GOTAS)\b/.test(titleNorm) ||
+      /\b(GTS|GOT|GOTA|GOTAS)\b/.test(titleNorm) ||
       (/\b(SOL\s*ORAL|SOL|SUSP)\b/.test(titleNorm) && /\b(10|15|20|30)\s*ML\b/.test(titleNorm)) ||
-      (/\b(10|15|20)\s*ML\b/.test(titleNorm) && !/\b(XRP|XPE|XAROPE|AMP|AMPOLA|INJ|SPRAY|CREME|POMADA)\b/.test(titleNorm))
+      (/\b(10|15|20|30)\s*ML\b/.test(titleNorm) && !/\b(XRP|XPE|XAROPE|AMP|AMPOLA|INJ|SPRAY|CREME|POMADA)\b/.test(titleNorm))
     );
   }
   if (form === 'XAROPE') {
-    return /\b(XRP|XPE|XAROPE|SOL|SUSP|ML|LIQ)\b/.test(titleNorm) &&
-      !/\b(CPRS|CPR|COMP|CAP|CAPS|GTS|GOTA|GOTAS)\b/.test(titleNorm);
+    return /\b(XRP|XPE|XP|XAROPE|SOL|SUSP|SUS|ML|LIQ)\b/.test(titleNorm) &&
+      !/\b(CPRS|CPR|COMP|CAP|CAPS|GTS|GOT|GOTA|GOTAS)\b/.test(titleNorm);
   }
   if (form === 'SACHE') {
     return /\b(SACHE|SACHES|PO)\b/.test(titleNorm);
   }
-  if (form === 'TOPICO') {
-    return /\b(CREME|CR|POMADA|POM|GEL)\b/.test(titleNorm);
+  if (form === 'CICLOPIROX_SOL') {
+    return /\b(15\s*ML|SOL|SOLUCAO|GTS|GOTAS)\b/.test(titleNorm) && !/\b(CREME|CR|ESM|ESMALTE)\b/.test(titleNorm);
+  }
+  if (form === 'CAPILAR') {
+    return /\b(CAPILAR|SOL|SOLUCAO|50\s*ML)\b/.test(titleNorm) && !/\b(CREME|CR|POMADA|POM|GEL)\b/.test(titleNorm);
+  }
+  if (form === 'NEOGERMINA_FR') {
+    return /\b(FR|5\s*ML|SUSP)\b/.test(titleNorm) && !/\b(CAPS|FLORA)\b/.test(titleNorm);
+  }
+  if (form === 'SPRAY') {
+    return /\bSPRAY\b/.test(titleNorm);
+  }
+  if (form === 'PASTILHA') {
+    return /\b(PAST|PASTILHA|C\s+12)\b/.test(titleNorm) && !/\bSPRAY\b/.test(titleNorm);
+  }
+  if (form === 'CREME') {
+    return /\b(CREME|CR)\b/.test(titleNorm) && !/\b(POMADA|POM|GEL)\b/.test(titleNorm);
+  }
+  if (form === 'POMADA') {
+    return /\b(POMADA|POM)\b/.test(titleNorm) && !/\b(CREME|CR|GEL)\b/.test(titleNorm);
+  }
+  if (form === 'GEL') {
+    return /\bGEL\b/.test(titleNorm) && !/\b(CREME|CR|POMADA|POM)\b/.test(titleNorm);
+  }
+  if (form === 'INJETAVEL') {
+    return /\b(INJ|INJETAVEL|AMP|AMPOLA|SERINGA|APLIC|ML)\b/.test(titleNorm) &&
+      !/\b(CPRS|CPR|COMP|CAP|CAPS|GTS|GOTA|GOTAS|XRP|XPE|XAROPE|CREME|POMADA)\b/.test(titleNorm);
+  }
+  if (form === 'COLIRIO') {
+    return /\b(OFT|COLIRIO|SOL\s*OFT|5\s*ML|10\s*ML|15\s*ML)\b/.test(titleNorm) &&
+      !/\b(CPRS|CPR|COMP|CAP|CAPS|CREME|POMADA|XRP|XPE|XAROPE)\b/.test(titleNorm);
   }
   return true;
 }
@@ -838,38 +1171,49 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
     if (page.url().includes('#/seller/product')) {
       const topSearchInput = page.locator('input[placeholder="Pesquisar"]').first();
       if (await topSearchInput.isVisible({ timeout: 800 }).catch(() => false)) {
-        const alreadySameScreen = await page
+        const screenBefore = await page
           .evaluate((targetQ) => {
             const inp = document.querySelector('input[placeholder="Pesquisar"]');
             const curVal = (inp?.value || '').trim().toUpperCase();
-            const cardsCount = document.querySelectorAll('.MuiCardContent-root').length;
-            const activePageBtn = document.querySelector('.MuiPagination-root button.Mui-selected, nav[aria-label*="pagination" i] button[aria-current="true"]');
+            const cards = document.querySelectorAll('.MuiCardContent-root');
+            const firstCard = (cards[0]?.innerText || '').slice(0, 80);
+            const showingEl = Array.from(document.querySelectorAll('div, span, p')).find((el) =>
+              /Mostrando\s+aproximadamente|Mostrando\s+\d+|NENHUM PRODUTO/i.test(el.innerText || '')
+            );
+            const showingTxt = (showingEl?.innerText || '').trim().slice(0, 60);
+            const activePageBtn = document.querySelector(
+              '.MuiPagination-root button.Mui-selected, nav[aria-label*="pagination" i] button[aria-current="true"]'
+            );
             const activePage = activePageBtn ? (activePageBtn.innerText || '').trim() : '1';
-            return curVal === targetQ.trim().toUpperCase() && cardsCount > 0 && activePage === '1';
+            const sameQuery = curVal === targetQ.trim().toUpperCase() && cards.length > 0 && activePage === '1';
+            return { sameQuery, sig: `${firstCard}||${showingTxt}` };
           }, searchQuery)
-          .catch(() => false);
+          .catch(() => ({ sameQuery: false, sig: '' }));
 
-        if (alreadySameScreen) {
+        if (screenBefore.sameQuery) {
           searchedInPlace = true;
         } else {
-          const respPromise = page
-            .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 3500 })
-            .catch(() => null);
-          await topSearchInput.click();
           await topSearchInput.fill(searchQuery);
           await topSearchInput.press('Enter');
-          const gotResp = await Promise.race([
-            respPromise,
-            new Promise((resolve) => setTimeout(() => resolve('fallback_click'), 1200)),
-          ]);
-          if (gotResp === 'fallback_click') {
-            const searchBtn = page.locator('button:has-text("PESQUISAR")').first();
-            if (await searchBtn.isVisible({ timeout: 400 }).catch(() => false)) {
-              await searchBtn.click().catch(() => {});
-            }
-            await respPromise;
+          // Poll rapido (100ms) ate a tela atualizar os cards ou exibir "nenhum produto" (sem travar 3.5s esperando URL)
+          for (let w = 0; w < 24; w++) {
+            await page.waitForTimeout(100);
+            const stateNow = await page
+              .evaluate(() => {
+                const cards = document.querySelectorAll('.MuiCardContent-root');
+                const firstCard = (cards[0]?.innerText || '').slice(0, 80);
+                const bodyTxt = document.body.innerText || '';
+                const isEmpty = /NENHUM PRODUTO ENCONTRADO|0 resultados/i.test(bodyTxt);
+                const showingEl = Array.from(document.querySelectorAll('div, span, p')).find((el) =>
+                  /Mostrando\s+aproximadamente|Mostrando\s+\d+|NENHUM PRODUTO/i.test(el.innerText || '')
+                );
+                const showingTxt = (showingEl?.innerText || '').trim().slice(0, 60);
+                return { count: cards.length, isEmpty, sig: `${firstCard}||${showingTxt}` };
+              })
+              .catch(() => ({ count: 0, isEmpty: false, sig: '' }));
+            if (stateNow.isEmpty) break;
+            if (stateNow.count > 0 && stateNow.sig !== screenBefore.sig) break;
           }
-          await page.waitForTimeout(180);
           searchedInPlace = true;
         }
       }
@@ -888,47 +1232,113 @@ async function fetchProductCards(page, searchQuery, filterState, pageNum = 1) {
 
     await ensureCatalogFiltersActive(page);
   } else {
-    // Rola ate o final da pagina e clica no botao da proxima pagina (paginacao real do Nexfar)
+    // Rola ate o final da pagina e clica no botao exato da proxima pagina (suporta MUI Pagination e paginacao customizada do Nexfar)
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-    await page.waitForTimeout(180);
+    await page.waitForTimeout(250);
 
-    const pageNumBtn = page
-      .locator(`.MuiPagination-root button:has-text("${pageNum}"), nav[aria-label*="pagination" i] button:has-text("${pageNum}")`)
-      .first();
-    const nextBtn = page
-      .locator('button[aria-label="Go to next page"], button[aria-label*="próxima" i], button[aria-label*="proxima" i], .MuiPagination-root button[aria-label*="next" i]')
-      .first();
+    const firstCardBefore = await page
+      .evaluate(() => (document.querySelector('.MuiCardContent-root')?.innerText || '').slice(0, 80))
+      .catch(() => '');
 
     const respPromise = page
-      .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 3500 })
+      .waitForResponse((r) => /\/api\/product\/search/i.test(r.url()) && r.status() === 200, { timeout: 4500 })
       .catch(() => null);
 
-    if (await pageNumBtn.isVisible({ timeout: 900 }).catch(() => false)) {
-      await pageNumBtn.scrollIntoViewIfNeeded();
-      await pageNumBtn.click();
-      await respPromise;
-      await page.waitForTimeout(200);
-    } else if (await nextBtn.isVisible({ timeout: 900 }).catch(() => false)) {
-      await nextBtn.scrollIntoViewIfNeeded();
-      await nextBtn.click();
-      await respPromise;
-      await page.waitForTimeout(200);
-    } else {
+    const clicked = await page.evaluate((targetPage) => {
+      const targetStr = String(targetPage);
+      const prevStr = String(targetPage - 1);
+
+      const isEnabled = (el) => {
+        if (!el || el.disabled) return false;
+        const cls = String(el.className || '');
+        if (cls.includes('Mui-disabled') || cls.includes('disabled')) return false;
+        if (el.getAttribute('aria-disabled') === 'true') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      // 1. MUI Pagination / nav[aria-label*="pagination"] com texto EXATO do numero da pagina
+      const muiBtns = Array.from(
+        document.querySelectorAll('.MuiPagination-root button, nav[aria-label*="pagination" i] button')
+      );
+      const exactMui = muiBtns.find((b) => (b.innerText || '').trim() === targetStr && isEnabled(b));
+      if (exactMui) {
+        exactMui.scrollIntoView({ block: 'center' });
+        exactMui.click();
+        return true;
+      }
+
+      // 2. Paginacao customizada (< 1 2 3 4 5 >): procura elemento clicavel com texto exato da pagina
+      // dentro de um container que tambem contenha a pagina anterior (ex: "1" ao lado de "2")
+      const allClickable = Array.from(document.querySelectorAll('button, a, [role="button"], li'));
+      const exactNumEl = allClickable.find((el) => {
+        if ((el.innerText || '').trim() !== targetStr || !isEnabled(el)) return false;
+        const container = el.closest('nav, ul, [class*="paginat" i]') || el.parentElement?.parentElement || el.parentElement;
+        if (!container) return false;
+        const siblings = Array.from(container.querySelectorAll('button, a, [role="button"], li, span'));
+        return siblings.some((s) => s !== el && (s.innerText || '').trim() === prevStr);
+      });
+      if (exactNumEl) {
+        exactNumEl.scrollIntoView({ block: 'center' });
+        exactNumEl.click();
+        return true;
+      }
+
+      // 3. Botao de "proxima pagina" (seta ">")
+      const nextBtn = document.querySelector(
+        'button[aria-label="Go to next page"], button[aria-label*="próxima" i], button[aria-label*="proxima" i], .MuiPagination-root button[aria-label*="next" i]'
+      );
+      if (nextBtn && isEnabled(nextBtn)) {
+        nextBtn.scrollIntoView({ block: 'center' });
+        nextBtn.click();
+        return true;
+      }
+
+      return false;
+    }, pageNum);
+
+    if (!clicked) {
       return { cards: [], hasNextPage: false };
+    }
+
+    await respPromise;
+    // Aguarda os cards da nova pagina renderizarem (ate 1.5s)
+    for (let w = 0; w < 6; w++) {
+      await page.waitForTimeout(250);
+      const firstCardAfter = await page
+        .evaluate(() => (document.querySelector('.MuiCardContent-root')?.innerText || '').slice(0, 80))
+        .catch(() => '');
+      if (firstCardAfter && firstCardAfter !== firstCardBefore) break;
     }
   }
 
   return page.evaluate((currentPage) => {
     const els = Array.from(document.querySelectorAll('.MuiCardContent-root'));
+    const nextStr = String(currentPage + 1);
+    const currStr = String(currentPage);
+
+    const isEnabled = (el) => {
+      if (!el || el.disabled) return false;
+      const cls = String(el.className || '');
+      if (cls.includes('Mui-disabled') || cls.includes('disabled')) return false;
+      if (el.getAttribute('aria-disabled') === 'true') return false;
+      return true;
+    };
+
     const nextBtn = document.querySelector(
       'button[aria-label="Go to next page"], button[aria-label*="próxima" i], button[aria-label*="proxima" i], .MuiPagination-root button[aria-label*="next" i]'
     );
     const nextPageNumBtn = Array.from(document.querySelectorAll('.MuiPagination-root button, nav[aria-label*="pagination" i] button')).find(
-      (b) => (b.innerText || '').trim() === String(currentPage + 1) && !b.disabled
+      (b) => (b.innerText || '').trim() === nextStr && isEnabled(b)
     );
-    const hasNextPage = Boolean(
-      nextPageNumBtn || (nextBtn && !nextBtn.disabled && !nextBtn.className.includes('Mui-disabled'))
-    );
+    const customNextNumBtn = Array.from(document.querySelectorAll('button, a, [role="button"], li')).find((el) => {
+      if ((el.innerText || '').trim() !== nextStr || !isEnabled(el)) return false;
+      const container = el.closest('nav, ul, [class*="paginat" i]') || el.parentElement?.parentElement || el.parentElement;
+      if (!container) return false;
+      const siblings = Array.from(container.querySelectorAll('button, a, [role="button"], li, span'));
+      return siblings.some((s) => s !== el && (s.innerText || '').trim() === currStr);
+    });
+    const hasNextPage = Boolean(nextPageNumBtn || customNextNumBtn || (nextBtn && isEnabled(nextBtn)));
 
     const cards = els
       .map((el, idx) => {
@@ -1013,23 +1423,28 @@ async function inspectYellowOffers(page, cardLocator, chosen, targetQty) {
   }
 
   if (!opened) {
-    if (
+    const metFromCard =
+      chosen.bestCondMinQty > 0 &&
+      targetQty >= chosen.bestCondMinQty &&
+      Number.isFinite(chosen.bestCondPrice)
+        ? chosen.bestCondPrice
+        : Infinity;
+    const higherTiers =
       chosen.bestCondMinQty > targetQty &&
       Number.isFinite(chosen.bestCondPrice) &&
       Number.isFinite(chosen.normalPrice) &&
       chosen.bestCondPrice < chosen.normalPrice
-    ) {
-      return [
-        {
-          minQty: chosen.bestCondMinQty,
-          price: chosen.bestCondPrice,
-          finalPrice: null,
-          discount: '',
-          rowIdx: -1,
-        },
-      ];
-    }
-    return [];
+        ? [
+            {
+              minQty: chosen.bestCondMinQty,
+              price: chosen.bestCondPrice,
+              finalPrice: null,
+              discount: '',
+              rowIdx: -1,
+            },
+          ]
+        : [];
+    return { higherTiers, bestMetPrice: metFromCard };
   }
 
   const rawRows = await page.evaluate(() => {
@@ -1057,13 +1472,33 @@ async function inspectYellowOffers(page, cardLocator, chosen, targetQty) {
 
   await clickTopRightDialogX(page);
 
+  let bestMetPrice =
+    chosen.bestCondMinQty > 0 &&
+    targetQty >= chosen.bestCondMinQty &&
+    Number.isFinite(chosen.bestCondPrice)
+      ? chosen.bestCondPrice
+      : Infinity;
+
+  for (const r of rawRows) {
+    const price = parseBrlNumber(r.priceRaw);
+    if (!Number.isFinite(price)) continue;
+    if (r.minQty <= targetQty && price < bestMetPrice) {
+      bestMetPrice = price;
+    }
+  }
+
+  const currentBest = Math.min(
+    Number.isFinite(chosen.normalPrice) ? chosen.normalPrice : Infinity,
+    bestMetPrice
+  );
+
   const byMinQty = new Map();
   for (const r of rawRows) {
     const price = parseBrlNumber(r.priceRaw);
     const finalPrice = parseBrlNumber(r.finalPriceRaw);
     if (!Number.isFinite(price)) continue;
-    if (Number.isFinite(chosen.normalPrice) && price >= chosen.normalPrice) continue;
-    // Se a quantidade que o cliente pediu JA atinge ou passa o minimo da oferta (ex: pediu 60 e min e 12, ou pediu 12 e min e 12),
+    if (Number.isFinite(currentBest) && price >= currentBest) continue;
+    // Se a quantidade que o cliente pediu JA atinge ou passa o minimo da oferta (ex: pediu 120 e min e 120 -> R$ 2,69),
     // o Nexfar ja aplica automatico — NAO precisa perguntar!
     if (r.minQty <= targetQty) continue;
 
@@ -1082,8 +1517,8 @@ async function inspectYellowOffers(page, cardLocator, chosen, targetQty) {
   if (
     chosen.bestCondMinQty > targetQty &&
     Number.isFinite(chosen.bestCondPrice) &&
-    Number.isFinite(chosen.normalPrice) &&
-    chosen.bestCondPrice < chosen.normalPrice &&
+    Number.isFinite(currentBest) &&
+    chosen.bestCondPrice < currentBest &&
     !byMinQty.has(chosen.bestCondMinQty)
   ) {
     byMinQty.set(chosen.bestCondMinQty, {
@@ -1095,7 +1530,10 @@ async function inspectYellowOffers(page, cardLocator, chosen, targetQty) {
     });
   }
 
-  return Array.from(byMinQty.values()).sort((a, b) => a.minQty - b.minQty);
+  return {
+    higherTiers: Array.from(byMinQty.values()).sort((a, b) => a.minQty - b.minQty),
+    bestMetPrice,
+  };
 }
 
 /**
@@ -1108,7 +1546,7 @@ async function inspectOrBuyInBluePromo(
   cardLocator,
   chosen,
   qty,
-  { addIfMeetsMin = true, forceQty = null, forceRowIdx = null, hasCheaperYellow = false } = {}
+  { addIfMeetsMin = true, forceQty = null, forceRowIdx = null, hasCheaperYellow = false, effectiveNormalPrice = null } = {}
 ) {
   const promoBadge = cardLocator.locator('.promotion-badge.combo').first();
   if (!(await promoBadge.isVisible({ timeout: 1500 }).catch(() => false))) {
@@ -1404,10 +1842,60 @@ async function inspectOrBuyInBluePromo(
     return res;
   }
 
-  // Se houver MAIS DE 1 promocao azul, NAO abre uma por uma — le Nome + Preco direto da tabela e pergunta no Telegram!
-  if (promoRows.length > 1) {
-    const inspected = promoRows.slice(0, 6).map((r) => {
-      const price = parseBrlNumber(r.tablePriceRaw);
+  const baselinePrice = Number.isFinite(effectiveNormalPrice)
+    ? effectiveNormalPrice
+    : Number.isFinite(chosen.normalPrice)
+      ? chosen.normalPrice
+      : Infinity;
+
+  // Filtra apenas promocoes azuis que sejam MAIS BARATAS que o preco ja atingido no card/oferta amarela!
+  // Ex: Neosoro 120 un na oferta amarela (R$ 2,69) ja e mais barato que todas as promocoes azuis -> nao pergunta!
+  const cheaperRows = promoRows
+    .map((r) => ({ ...r, parsedPrice: parseBrlNumber(r.tablePriceRaw) }))
+    .filter((r) => !Number.isFinite(baselinePrice) || !Number.isFinite(r.parsedPrice) || r.parsedPrice < baselinePrice);
+
+  if (cheaperRows.length === 0) {
+    await clickTopRightX();
+    return null;
+  }
+
+  // Se nao houver oferta amarela ainda mais barata em qtd maior, tenta aplicar AUTOMATICAMENTE a promocao FLEXIVEL mais barata
+  // sempre que a quantidade pedida ja atingir o minimo (sem perguntar no Telegram)!
+  const chosenTitleNorm = normalizeText(chosen.title || '');
+  const isDipirona1g120 =
+    qty >= 120 &&
+    chosenTitleNorm.includes('DIPIRONA') &&
+    (/\b1\s*G\b/.test(chosenTitleNorm) || /\b1000\b/.test(chosenTitleNorm));
+
+  const flexRows = cheaperRows
+    .filter((r) => !r.isComboDetail)
+    .sort((a, b) => {
+      if (isDipirona1g120) {
+        const aLucena = /REBAIXA\s+NEO\s+QU[IÍ]MICA.*LUCENA/i.test(a.name) ? 0 : 1;
+        const bLucena = /REBAIXA\s+NEO\s+QU[IÍ]MICA.*LUCENA/i.test(b.name) ? 0 : 1;
+        if (aLucena !== bLucena) return aLucena - bLucena;
+      }
+      const pa = Number.isFinite(a.parsedPrice) ? a.parsedPrice : Infinity;
+      const pb = Number.isFinite(b.parsedPrice) ? b.parsedPrice : Infinity;
+      return pa - pb;
+    });
+
+  if (addIfMeetsMin && !hasCheaperYellow && flexRows.length > 0) {
+    const bestFlex = flexRows[0];
+    const autoRes = await processRow(bestFlex, true);
+    if (autoRes?.addedInPromo) {
+      await clickTopRightX();
+      return autoRes;
+    }
+    if (cheaperRows.length === 1) {
+      await clickTopRightX();
+      return autoRes;
+    }
+  }
+
+  // Se sobraram promocoes que exigem qtd maior ou sao combos, pergunta no Telegram
+  if (cheaperRows.length > 1) {
+    const inspected = cheaperRows.slice(0, 6).map((r) => {
       const minInName = r.name.match(/MIN\s*(\d+)\s*UN/i);
       const minQty = minInName ? Number.parseInt(minInName[1], 10) : 1;
       return {
@@ -1415,7 +1903,7 @@ async function inspectOrBuyInBluePromo(
         isComboDetail: r.isComboDetail,
         rowIdx: r.rowIdx,
         name: r.name,
-        price,
+        price: r.parsedPrice,
         minQty,
       };
     });
@@ -1423,13 +1911,7 @@ async function inspectOrBuyInBluePromo(
     return { multiPromos: inspected };
   }
 
-  const singleRow = promoRows[0];
-  const singleTablePrice = parseBrlNumber(singleRow.tablePriceRaw);
-  if (Number.isFinite(singleTablePrice) && Number.isFinite(chosen.normalPrice) && singleTablePrice >= chosen.normalPrice) {
-    await clickTopRightX();
-    return null;
-  }
-
+  const singleRow = cheaperRows[0];
   const shouldAutoBuy = addIfMeetsMin && !hasCheaperYellow;
   const singleRes = await processRow(singleRow, shouldAutoBuy);
   await clickTopRightX();
@@ -1449,12 +1931,59 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
     };
   }
 
-  const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+  // Auto-correcao de grafia pelo catalogo oficial do Nexfar (ex: HISSONGEX -> HISCONGEX, RIFORTRAT -> RIFOTRAT)
+  if (!item.ean && item.termo_busca) {
+    const corrected = correctProductNameFromCatalog(item.termo_busca)
+      .replace(/\bRIFORTRAT\b/gi, 'RIFOTRAT')
+      .replace(/\bAG[IL]{1,2}GRIP\s*DUO\b/gi, 'AGIIGRIP DUO');
+    if (corrected && corrected !== item.termo_busca) {
+      item = { ...item, termo_busca: corrected };
+    }
+  }
+
+  let rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+  const rawTermNorm = normalizeText(item.termo_busca);
+  if (!rawEan && rawTermNorm.includes('NEOLEFRIN') && /\bNOITE\b/.test(rawTermNorm)) {
+    rawEan = '7896714265933';
+  } else if (!rawEan && /\b(CERLEG|CELERG)\b/.test(rawTermNorm)) {
+    rawEan = /\b(XRP|XPE|XAROPE|LIQ|LIQUIDO|SOL|SUSP)\b/.test(rawTermNorm) ? '7896004706559' : '7896004706528';
+  } else if (!rawEan && /\bT[IY]LEMAX[IY]?\b/.test(rawTermNorm) && /\b(INF|INFANTIL)\b/.test(rawTermNorm)) {
+    rawEan = '7899470808321';
+  } else if (
+    !rawEan &&
+    (rawTermNorm.includes('COLIRIO TEUTO') || (rawTermNorm === 'COLIRIO' && normalizeText(item.laboratorio) === 'TEUTO'))
+  ) {
+    rawEan = '7896112141655';
+  }
   const isEanSearch = rawEan.length === 13;
   const termNormInit = normalizeText(item.termo_busca);
   const isAmoxClavQuery = !isEanSearch && /\bAMOX/.test(termNormInit) && /\bCLAV/.test(termNormInit);
+  const isVitDQuery = !isEanSearch && /\b(VITAMINA\s+D(?:\s*3)?|VIT\s+D(?:\s*3)?|COLECALCIFEROL|D\s*3)\b/.test(termNormInit);
+  const isOlmesartanaQuery = !isEanSearch && /\bOLMESA(?:RTANA)?\b/.test(termNormInit);
+  const isAtorvastatinaQuery = !isEanSearch && termNormInit.includes('ATORVASTATINA');
+  const isDirectBrandQuery =
+    !isEanSearch &&
+    (termNormInit.includes('COLEGORIC') ||
+      termNormInit.includes('CICLOPIROX') ||
+      termNormInit.includes('DIETILAMON') ||
+      termNormInit.includes('HISTAMIN') ||
+      termNormInit.includes('DORONA') ||
+      termNormInit.includes('DIPROSPAN') ||
+      termNormInit.includes('ASSEPTCARE') ||
+      termNormInit.includes('ACEBROFILINA') ||
+      termNormInit.includes('AZITROMICINA') ||
+      termNormInit.includes('NEOGERMINA') ||
+      termNormInit.includes('NEOPIRIDIN') ||
+      termNormInit.includes('RIFOTRAT') ||
+      termNormInit.includes('DECONGEX') ||
+      /\b(BRONF|BROMF|BROFEN)\b/.test(termNormInit) ||
+      (termNormInit.includes('DIPIRONA') && /\b(10|20|100)\s*ML\b/.test(termNormInit)) ||
+      (termNormInit.includes('VALERATO') && termNormInit.includes('BETAMETASONA')) ||
+      (/\bBETA(?:METASONA)?\b/.test(termNormInit) && /\b(DIPROPIONATO|FOSFATO|INJ|INJETAVEL|AMP|AMPOLA)\b/.test(termNormInit)) ||
+      /\bRESFEGRIP[EA]?\b/.test(termNormInit) ||
+      /\bAG[IL]{1,2}GRIP\b/.test(termNormInit));
   const catalogHints =
-    isEanSearch || isAmoxClavQuery
+    isEanSearch || isAmoxClavQuery || isVitDQuery || isOlmesartanaQuery || isAtorvastatinaQuery || isDirectBrandQuery
       ? []
       : resolveFromNexfarCatalog(item.termo_busca, {
           ehPrincipioAtivo: Boolean(item.eh_principio_ativo),
@@ -1466,15 +1995,23 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
     ? [rawEan]
     : isAmoxClavQuery
       ? ['CLAVUL', 'AMOX']
-      : exactCatalogEan
-        ? [exactCatalogEan, ...buildSearchQueries(item.termo_busca)]
-        : [...new Set([...buildSearchQueries(item.termo_busca), ...catalogHints])];
+      : isVitDQuery
+        ? ['D3']
+        : isOlmesartanaQuery
+          ? ['OLMESARTANA']
+          : isAtorvastatinaQuery
+            ? ['ATORVASTATINA']
+            : exactCatalogEan
+              ? [exactCatalogEan, ...buildSearchQueries(item.termo_busca)]
+              : [...new Set([...buildSearchQueries(item.termo_busca), ...catalogHints])];
   const constraints = extractStrictConstraints(item.termo_busca);
 
   let chosen = null;
+  let similarFallback = null;
 
   for (const query of queries) {
-    const maxPages = isAmoxClavQuery ? 5 : 3;
+    const queryIsEan = /^\d{13}$/.test(query);
+    const maxPages = queryIsEan ? 1 : 4;
     for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
       const { cards, hasNextPage } = await fetchProductCards(page, query, filterState, pageNum);
       if (cards.length === 0) break;
@@ -1501,8 +2038,9 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         };
       });
 
-      if (isEanSearch) {
-        const exactEanCard = candidates.find((c) => (c.fullText || '').includes(rawEan)) || candidates[0];
+      if (isEanSearch || queryIsEan) {
+        const eanTarget = isEanSearch ? rawEan : query;
+        const exactEanCard = candidates.find((c) => (c.fullText || '').includes(eanTarget)) || candidates[0];
         if (exactEanCard) {
           chosen = exactEanCard;
           break;
@@ -1510,18 +2048,35 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
       }
 
       // 1. Trava de associacao (ex: Ceto+beta+neom exige os 3; Ceto+beta exige os 2 e rejeita 3 componentes)
-      if (constraints.isCombo && constraints.comboPrefixes.length >= 2) {
+      if (constraints.isOlmesartanaCombo) {
+        candidates = candidates.filter((c) => {
+          if (!c.titleNorm.includes('OLMESARTANA')) return false;
+          if (constraints.olmesartanaPartner === 'ANLO') {
+            if (!/\bANLO/.test(c.titleNorm)) return false;
+          } else if (constraints.olmesartanaPartner === 'HCTZ') {
+            if (!/\b(HCTZ|HIDR)/.test(c.titleNorm)) return false;
+          } else {
+            if (!/\b(HCTZ|HIDR|ANLO)/.test(c.titleNorm)) return false;
+          }
+          if (constraints.olmesartanaDosageRegexes.length > 0) {
+            return constraints.olmesartanaDosageRegexes.every((rx) => rx.test(c.titleNorm));
+          }
+          return true;
+        });
+      } else if (constraints.isCombo && constraints.comboPrefixes.length >= 2) {
         const wantedPlusCount = constraints.comboPrefixes.length - 1;
         candidates = candidates.filter((c) => {
           const allMatch = constraints.comboPrefixes.every((pref) => c.titleNorm.includes(pref));
           if (!allMatch) return false;
-          // Remove "+" dentro de dosagens (ex: "500MG+125MG", "400MG+57MG") antes de contar componentes!
-          const titleWithoutDosagePlus = c.title.replace(/\d+(?:[.,]\d+)?\s*(?:MG|MCG|G|ML|UI)(?:\/(?:ML|G))?\s*\+\s*\d+/gi, '');
+          // Remove "+" dentro de dosagens (ex: "500MG+125MG" ou "50+5MG") e acessorios ("+SERINGA", "+APLIC", "+COPO") antes de contar componentes!
+          const titleWithoutDosagePlus = c.title
+            .replace(/\d+(?:[.,]\d+)?\s*(?:(?:MG|MCG|G|ML|UI)(?:\/(?:ML|G))?)?\s*\+\s*\d+/gi, '')
+            .replace(/\+\s*(?:SERINGA|APLIC(?:ADOR)?|AGULHA|COPO(?:\s+DOSADOR)?|COLETOR|DILUENTE)\b/gi, '');
           const plusInTitle = (titleWithoutDosagePlus.match(/\+/g) || []).length;
           if (plusInTitle > wantedPlusCount) return false;
           return true;
         });
-      } else if (!constraints.isCombo) {
+      } else if (!constraints.isCombo && !constraints.isDiprospan && !constraints.isDorona && !constraints.isAzitromicinaSusp) {
         const nonCombo = candidates.filter((c) => !c.title.includes('+'));
         if (nonCombo.length > 0) {
           candidates = nonCombo;
@@ -1533,18 +2088,31 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         break;
       }
 
-      // 1b. Trava de Loperamida Cartela / Hospitalar (50x4, c/200, 25x4, HOSP)
+      // 1b. Trava de Hospitalar / Cartela (50x4, 25x4, 20x10, 25x6, c/200, c/150, HOSP) e Display (Elixir Colegorico)
       if (constraints.wantHospitalar25x4) {
         const hospOnly = candidates.filter(
           (c) =>
-            /\b(HOSP|HOSPITALAR|50\s*X\s*4|25\s*X\s*4|200\s*CPRS|C\s*200)\b/.test(c.titleNorm) ||
-            /(50\s*X\s*4|25\s*X\s*4|C\/?\s*200)/i.test(c.title)
+            /\b(HOSP|HOSPITALAR|50\s*X\s*4|25\s*X\s*4|20\s*X\s*10|25\s*X\s*6|200\s*CPRS|150\s*CPRS|C\s*200|C\s*150)\b/.test(c.titleNorm) ||
+            /(50\s*X\s*4|25\s*X\s*4|20\s*X\s*10|25\s*X\s*6|C\/?\s*200|C\/?\s*150)/i.test(c.title)
         );
         if (hospOnly.length === 0) {
           if (hasNextPage) continue;
           break;
         }
         candidates = hospOnly;
+      }
+
+      if (constraints.isColegorico) {
+        const elixirOnly = candidates.filter((c) => c.titleNorm.includes('ELIXIR'));
+        if (elixirOnly.length > 0) candidates = elixirOnly;
+        if (constraints.wantDisplay) {
+          const displayOnly = candidates.filter((c) => /\b(DISPLAY|1\s*X\s*12)\b/.test(c.titleNorm) || /1\s*X\s*12/i.test(c.title));
+          if (displayOnly.length === 0) {
+            if (hasNextPage) continue;
+            break;
+          }
+          candidates = displayOnly;
+        }
       }
 
       // 2. Trava de dosagem
@@ -1603,6 +2171,23 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         candidates = diaOnly;
       }
 
+      if (constraints.isAcebrofilina && constraints.acebroType) {
+        const byAcebro = candidates.filter((c) => {
+          if (constraints.acebroType === 'AD') {
+            return (
+              (/\b(AD|ADT|ADULTO|10\s*MG|50\s*MG)\b/.test(c.titleNorm) || !/\b(INF|INFANTIL|PED|25\s*MG|5\s*MG)\b/.test(c.titleNorm)) &&
+              !/\b(INF|INFANTIL|PED|25\s*MG|5\s*MG)\b/.test(c.titleNorm)
+            );
+          }
+          return /\b(INF|INFANTIL|PED|25\s*MG|5\s*MG)\b/.test(c.titleNorm) && !/\b(AD|ADT|ADULTO|10\s*MG|50\s*MG)\b/.test(c.titleNorm);
+        });
+        if (byAcebro.length === 0) {
+          if (hasNextPage) continue;
+          break;
+        }
+        candidates = byAcebro;
+      }
+
       if (constraints.wantAdulto) {
         const adultoOnly = candidates.filter(
           (c) => /\b(ADULTO|ADT)\b/.test(c.titleNorm) || !/\b(INF|INFANTIL|PED|PEDIATRICO)\b/.test(c.titleNorm)
@@ -1622,13 +2207,34 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
       }
 
       // 3. Principio ativo -> SEMPRE generico (nunca cai em SIMILAR como FENBIP quando pediu principio ativo!)
-      if (item.eh_principio_ativo) {
+      const isVitaminaD = /\b(VITAMINA\s+D(?:\s*3)?|VIT\s+D(?:\s*3)?|COLECALCIFEROL|D\s*3)\b/.test(normalizeText(item.termo_busca));
+      const forceGenericDiprospan = constraints.isDiprospan && !normalizeText(item.termo_busca).includes('DIPROSPAN');
+      if ((item.eh_principio_ativo || forceGenericDiprospan) && !isVitaminaD) {
         const genericsOnly = candidates.filter((c) => c.isGeneric);
         if (genericsOnly.length > 0) {
           candidates = genericsOnly;
         } else {
           const nonSimilars = candidates.filter((c) => !c.isSimilar && !c.title.includes(' - '));
           if (nonSimilars.length === 0) {
+            // Guarda o similar mais barato com o mesmo principio ativo para perguntar no Telegram se nao achar generico!
+            const termNormSim = normalizeText(item.termo_busca);
+            const skipSim = new Set([
+              'GEN', 'GENERICO', 'CLOR', 'CLORIDRATO', 'MAL', 'MALEATO', 'SULF', 'SULFATO',
+              'ACIDO', 'DIPROPIONATO', 'BESILATO', 'SUCCINATO', 'CREME', 'POMADA', 'GOTAS', 'GTS', 'COMP', 'CPRS', 'DE', 'DA', 'DO',
+            ]);
+            const simMainWord = termNormSim
+              .split(' ')
+              .find((w) => w.length >= 4 && !/^\d+$/.test(w) && !skipSim.has(w));
+            const matchingSimilars = candidates
+              .filter((c) => {
+                if (!simMainWord) return true;
+                const pref = simMainWord.length <= 7 ? simMainWord : simMainWord.slice(0, 7);
+                return c.titleNorm.includes(pref);
+              })
+              .sort((a, b) => a.price - b.price);
+            if (matchingSimilars[0] && (!similarFallback || matchingSimilars[0].price < similarFallback.price)) {
+              similarFallback = matchingSimilars[0];
+            }
             if (hasNextPage) continue;
             break;
           }
@@ -1636,10 +2242,9 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         }
       }
 
-      // 4. Laboratorio (se o pedido exigiu um laboratorio especifico como NEO QUIMICA, exige que seja dele!)
+      // 4. Laboratorio (se o pedido exigiu um laboratorio especifico como NEO QUIMICA ou EMS, exige que seja dele!)
       if (item.laboratorio) {
-        const labNorm = normalizeText(item.laboratorio);
-        const byLab = candidates.filter((c) => normalizeText(c.lab + ' ' + c.fullText).includes(labNorm));
+        const byLab = candidates.filter((c) => matchesLabName(c.lab, item.laboratorio, c.fullText));
         if (byLab.length === 0) {
           if (hasNextPage) continue;
           break;
@@ -1653,9 +2258,14 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
       const termNormAll = normalizeText(item.termo_busca);
       const isSpecialAlias =
         isEanSearch ||
+        queryIsEan ||
+        isVitaminaD ||
+        constraints.isColegorico ||
+        constraints.isAgiigripDuo ||
+        constraints.isDiprospan ||
         termNormAll.includes('DIPROSPAN') ||
         termNormAll.includes('DECONGEX') ||
-        /\b(BRONF|BROMF)\b/.test(termNormAll) ||
+        /\b(BRONF|BROMF|BROFEN)\b/.test(termNormAll) ||
         constraints.isCombo;
 
       if (!isSpecialAlias) {
@@ -1663,9 +2273,13 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
           'GEN', 'GENERICO', 'CLOR', 'CLORIDRATO', 'MAL', 'MALEATO', 'SULF', 'SULFATO',
           'ACIDO', 'DIPROPIONATO', 'BESILATO', 'SUCCINATO', 'COLIRIO', 'NEO', 'ENAN', 'DE', 'DA', 'DO',
         ]);
-        const mainDrugWord = termNormAll
-          .split(' ')
-          .find((w) => w.length >= 4 && !/^\d+$/.test(w) && !skipPrefixes.has(w));
+        const mainDrugWord = termNormAll.includes('DIETILAMON')
+          ? 'DIETILAMONIO'
+          : constraints.isValeratoBeta
+            ? 'VALERATO'
+            : termNormAll
+                .split(' ')
+                .find((w) => w.length >= 4 && !/^\d+$/.test(w) && !skipPrefixes.has(w));
         if (mainDrugWord) {
           const requiredPrefix = mainDrugWord.length <= 7 ? mainDrugWord : mainDrugWord.slice(0, 7);
           const byMainName = candidates.filter((c) => c.titleNorm.includes(requiredPrefix));
@@ -1683,7 +2297,9 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         .filter((t) => t.length >= 2);
 
       const scored = candidates.map((c) => {
-        const hits = searchTokens.filter((t) => c.titleNorm.includes(t)).length;
+        const hits = searchTokens.filter(
+          (t) => c.titleNorm.includes(t) || (t.length >= 6 && c.titleNorm.includes(t.slice(0, 5)))
+        ).length;
         return { ...c, hits };
       });
 
@@ -1705,6 +2321,27 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
   }
 
   if (!chosen) {
+    if (similarFallback && !skipMinQtyPrompt) {
+      const cleanSimilarTerm = (similarFallback.title || '').replace(/\s+-\s+.*$/, '').trim();
+      return {
+        ok: false,
+        decisionNeeded: {
+          type: 'similar_fallback',
+          item,
+          matchedTitle: similarFallback.title,
+          lab: similarFallback.lab || '',
+          normalPrice: similarFallback.price,
+          similarItem: {
+            ...item,
+            termo_busca: cleanSimilarTerm || similarFallback.title,
+            ean: '',
+            laboratorio: similarFallback.lab || '',
+            eh_principio_ativo: false,
+          },
+          filterState,
+        },
+      };
+    }
     return {
       ok: false,
       reason: `Nao encontrei "${item.termo_busca}" com estoque disponivel`,
@@ -1731,16 +2368,29 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
   // 1. Verifica ofertas em amarelo / Melhor condicao:
   // Otimizacao: se o cliente JA pediu >= a quantidade da "Melhor condicao" do card E NAO ha Promocao Azul,
   // pula a abertura do modal de Ofertas (ja pegou o melhor preco automaticamente!).
-  // Se houver Promocao Azul junto ou se pediu menos que a Melhor condicao, inspeciona e pergunta no Telegram.
+  // Se houver Promocao Azul junto ou se pediu menos que a Melhor condicao, inspeciona para saber o melhor preco ja atingido.
   let yellowOptions = [];
+  let bestMetYellowPrice =
+    chosen.bestCondMinQty > 0 && targetQty >= chosen.bestCondMinQty && Number.isFinite(chosen.bestCondPrice)
+      ? chosen.bestCondPrice
+      : Infinity;
   const alreadyMetBestCond = chosen.bestCondMinQty > 0 && targetQty >= chosen.bestCondMinQty;
   const hasAnyYellowSignal = Boolean(chosen.hasYellowOffer || chosen.bestCondMinQty > 0);
   const shouldInspectYellow = !skipMinQtyPrompt && hasAnyYellowSignal && (chosen.hasBluePromo || !alreadyMetBestCond);
   if (shouldInspectYellow) {
     try {
-      yellowOptions = await inspectYellowOffers(page, cardLocator, chosen, targetQty);
+      const yRes = await inspectYellowOffers(page, cardLocator, chosen, targetQty);
+      yellowOptions = yRes.higherTiers || [];
+      if (Number.isFinite(yRes.bestMetPrice) && yRes.bestMetPrice < bestMetYellowPrice) {
+        bestMetYellowPrice = yRes.bestMetPrice;
+      }
     } catch {}
   }
+
+  const effectiveNormalPrice = Math.min(
+    Number.isFinite(chosen.normalPrice) ? chosen.normalPrice : Infinity,
+    bestMetYellowPrice
+  );
 
   // 2. Verifica Promocoes Azuis (1 ou varias promocoes: Rebaixa, Combos, etc.)
   let promoOptions = [];
@@ -1749,6 +2399,7 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
       const promoRes = await inspectOrBuyInBluePromo(page, cardLocator, chosen, targetQty, {
         addIfMeetsMin: true,
         hasCheaperYellow: yellowOptions.length > 0,
+        effectiveNormalPrice,
       });
       if (promoRes?.addedInPromo) {
         return {
@@ -1778,7 +2429,7 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
         filterState,
         matchedTitle: chosen.title,
         lab: chosen.lab || '',
-        normalPrice: Number.isFinite(chosen.normalPrice) ? chosen.normalPrice : null,
+        normalPrice: Number.isFinite(effectiveNormalPrice) ? effectiveNormalPrice : null,
         promoOptions,
         promoOption: promoOptions[0] || null,
         yellowOptions,
@@ -1796,10 +2447,7 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
   await qtyInput.blur();
   await page.waitForTimeout(220);
 
-  const appliedPrice =
-    chosen.bestCondMinQty > 0 && targetQty >= chosen.bestCondMinQty && Number.isFinite(chosen.bestCondPrice)
-      ? chosen.bestCondPrice
-      : chosen.normalPrice;
+  const appliedPrice = Number.isFinite(effectiveNormalPrice) ? effectiveNormalPrice : chosen.normalPrice;
 
   const lowStockWarning =
     chosen.stockQty != null && chosen.stockQty > 0 && chosen.stockQty <= 5
@@ -1822,6 +2470,17 @@ async function addItemToNexfarDraft(page, item, filterState, { skipMinQtyPrompt 
 export async function executePriceDecision(decision, choice, optionIdx = 0) {
   const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
   await ensureNexfarLoggedIn(page);
+
+  if (choice === 'similar') {
+    const res = await addItemToNexfarDraft(page, decision.similarItem, decision.filterState, {
+      skipMinQtyPrompt: true,
+      forceQuantity: decision.item.quantidade,
+    });
+    if (!res.ok) return { message: `⚠️ Falha ao lancar o similar: ${res.reason}` };
+    const labLabel = res.lab ? ` [${res.lab}]` : '';
+    const priceLabel = res.price != null ? ` (R$ ${res.price.toFixed(2).replace('.', ',')})` : '';
+    return { message: `✅ Similar adicionado: ${res.matchedTitle}${labLabel} — Qtd: ${decision.item.quantidade}${priceLabel}` };
+  }
 
   if (choice === 'normal') {
     const res = await addItemToNexfarDraft(page, decision.item, decision.filterState, {
@@ -1984,11 +2643,34 @@ function getGeolabPreferenceRule(item, order) {
     };
   }
 
-  // 6. Ibuprofeno 100mg gts / 50mg gts -> GEOLAB
-  if (/\bIBUPROFENO\b/.test(norm) && isGts && (/\b100\b/.test(norm) || /\b50\b/.test(norm))) {
+  // 6. Ibuprofeno 50mg (gts ou 50mg) -> GEOLAB (EAN 7899095260443, IBUPROFENO 50MG/ML C/30ML) com fallback generico
+  if (/\bIBUPROFENO\b/.test(norm) && /\b50\b/.test(norm)) {
+    return {
+      primaryItem: {
+        ...item,
+        ean: '7899095260443',
+        termo_busca: 'IBUPROFENO 50MG/ML C/30ML',
+        laboratorio: 'GEOLAB',
+        eh_principio_ativo: true,
+      },
+      fallbackItem: { ...item, ean: '', laboratorio: '', eh_principio_ativo: true },
+    };
+  }
+
+  // 6b. Ibuprofeno 100mg gts -> GEOLAB com fallback generico
+  if (/\bIBUPROFENO\b/.test(norm) && isGts && /\b100\b/.test(norm)) {
     return {
       primaryItem: { ...item, laboratorio: 'GEOLAB', eh_principio_ativo: true },
-      fallbackItem: null,
+      fallbackItem: { ...item, laboratorio: '', eh_principio_ativo: true },
+    };
+  }
+
+  // 6c. Vitamina D / D3 -> trava NEO QUIMICA na lateral, busca "D3", destrava depois; se nao tiver NEO, busca "D3" em todas as paginas
+  if (/\b(VITAMINA\s+D(?:\s*3)?|VIT\s+D(?:\s*3)?|COLECALCIFEROL|D\s*3)\b/.test(norm)) {
+    return {
+      tempSidebarLab: 'NEO QUIMICA',
+      primaryItem: { ...item, laboratorio: 'NEO QUIMICA', eh_principio_ativo: false },
+      fallbackItem: { ...item, laboratorio: '', eh_principio_ativo: false },
     };
   }
 
@@ -2066,7 +2748,17 @@ export async function submitDraftToNexfar(order, nexfarItems) {
   for (const item of itemsToType) {
     try {
       const geoPref = getGeolabPreferenceRule(item, order);
-      let res = await addItemToNexfarDraft(page, geoPref ? geoPref.primaryItem : item, filterState);
+      let res;
+      if (geoPref?.tempSidebarLab && !order.somente_laboratorio) {
+        await setSidebarManufacturerFilter(page, geoPref.tempSidebarLab, true);
+        try {
+          res = await addItemToNexfarDraft(page, geoPref.primaryItem, filterState);
+        } finally {
+          await setSidebarManufacturerFilter(page, geoPref.tempSidebarLab, false);
+        }
+      } else {
+        res = await addItemToNexfarDraft(page, geoPref ? geoPref.primaryItem : item, filterState);
+      }
       if (geoPref && !res.ok && !res.decisionNeeded && !res.redirectToMercadoFarma && geoPref.fallbackItem) {
         res = await addItemToNexfarDraft(page, geoPref.fallbackItem, filterState);
       }
@@ -2419,7 +3111,8 @@ export async function selectTermAndSubmitNexfarOrder(termText) {
  * para ser colado na busca de loja do Mercado Farma.
  */
 export async function lookupClientCnpjInNexfar(order) {
-  const rawCnpj = (order.cnpj || '').trim();
+  const resolved = resolveClientFromStoreTable(order);
+  const rawCnpj = (resolved.cnpj || '').trim();
   const digits = rawCnpj.replace(/\D/g, '');
   if (digits.length === 14) {
     return { cnpj: rawCnpj, digits };
@@ -2428,7 +3121,7 @@ export async function lookupClientCnpjInNexfar(order) {
   const page = await getOrOpenPage(config.nexfarUrl, 'nexfar');
   await ensureNexfarLoggedIn(page);
 
-  let razaoClean = stripAccents(order.razao_social || '');
+  let razaoClean = stripAccents(resolved.razao_social || '');
   if (normalizeText(razaoClean) === 'JIE') razaoClean = 'J I E';
 
   const queries = buildClientSearchQueries(razaoClean, rawCnpj, digits);
@@ -2635,7 +3328,21 @@ export async function checkItemPriceInNexfar(item) {
   }
 
   const filterState = await applyCatalogFilters(page, item.laboratorio || '');
-  const rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+  // Auto-correcao de grafia pelo catalogo oficial do Nexfar (ex: HISSONGEX -> HISCONGEX, RIFORTRAT -> RIFOTRAT)
+  if (!item.ean && item.termo_busca) {
+    const corrected = correctProductNameFromCatalog(item.termo_busca)
+      .replace(/\bRIFORTRAT\b/gi, 'RIFOTRAT')
+      .replace(/\bAG[IL]{1,2}GRIP\s*DUO\b/gi, 'AGIIGRIP DUO');
+    if (corrected && corrected !== item.termo_busca) {
+      item = { ...item, termo_busca: corrected };
+    }
+  }
+
+  let rawEan = (item.ean || '').replace(/\D/g, '') || (/^\d{13}$/.test((item.termo_busca || '').trim()) ? item.termo_busca.trim() : '');
+  const rawTermNorm = normalizeText(item.termo_busca);
+  if (!rawEan && rawTermNorm.includes('NEOLEFRIN') && /\bNOITE\b/.test(rawTermNorm)) {
+    rawEan = '7896714265933';
+  }
   const isEanSearch = rawEan.length === 13;
   const catalogHints = isEanSearch
     ? []
@@ -2699,9 +3406,8 @@ export async function checkItemPriceInNexfar(item) {
         if (genOnly.length) candidates = genOnly;
       }
       if (item.laboratorio) {
-        const labNorm = normalizeText(item.laboratorio);
-        const byLab = candidates.filter((c) => normalizeText(`${c.lab} ${c.fullText}`).includes(labNorm));
-        if (byLab.length) candidates = byLab;
+        const byLab = candidates.filter((c) => matchesLabName(c.lab, item.laboratorio, c.fullText));
+        candidates = byLab;
       }
     }
 

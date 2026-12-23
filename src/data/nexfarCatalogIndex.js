@@ -6,16 +6,34 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CATALOG_PATH = path.resolve(__dirname, 'nexfarCatalog.json');
 
 let cachedItems = null;
+let cachedWordFreq = null;
+let cachedWordList = null;
 
 function norm(s) {
   return (s || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toUpperCase()
+    .replace(/(\d)\.(\d{3})\b/g, '$1$2')
     .replace(/(\d)([A-Z])/g, '$1 $2')
     .replace(/[^A-Z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function stripLabGroupSuffix(rawLab) {
+  return String(rawLab || '').replace(/\s*-\s*GRUPO\b.*$/i, '').trim();
+}
+
+function matchesLabName(candidateLab, requestedLab) {
+  const req = norm(stripLabGroupSuffix(requestedLab));
+  if (!req) return true;
+  const primary = norm(stripLabGroupSuffix(candidateLab));
+  if (!primary) return false;
+  if (req.length <= 4) {
+    return new RegExp(`\\b${req}\\b`).test(primary);
+  }
+  return primary.includes(req);
 }
 
 function getCatalogItems() {
@@ -27,6 +45,136 @@ function getCatalogItems() {
     cachedItems = [];
   }
   return cachedItems;
+}
+
+function getCatalogWordIndex() {
+  if (cachedWordFreq && cachedWordList) {
+    return { wordFreq: cachedWordFreq, wordList: cachedWordList };
+  }
+  const items = getCatalogItems();
+  const freq = new Map();
+  for (const it of items) {
+    const baseName = String(it.nome || '').split(' - ')[0];
+    const tokens = norm(baseName).split(' ');
+    for (const t of tokens) {
+      if (t.length >= 5 && /^[A-Z]+$/.test(t)) {
+        freq.set(t, (freq.get(t) || 0) + 1);
+      }
+    }
+  }
+  cachedWordFreq = freq;
+  cachedWordList = Array.from(freq.keys());
+  return { wordFreq: cachedWordFreq, wordList: cachedWordList };
+}
+
+function levenshtein(a, b, maxDist = 2) {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  let prev = new Array(n + 1);
+  let curr = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let rowMin = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const v = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = v;
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+const FUZZY_SKIP_WORDS = new Set([
+  'CREME', 'POMADA', 'COMPRIMIDO', 'COMPRIMIDOS', 'CAPSULA', 'CAPSULAS', 'GOTAS', 'XAROPE',
+  'SOLUCAO', 'SUSPENSAO', 'SPRAY', 'INJETAVEL', 'AMPOLA', 'AMPOLAS', 'ADULTO', 'INFANTIL',
+  'PEDIATRICO', 'GENERICO', 'GENERICA', 'SIMILAR', 'CAIXA', 'CAIXAS', 'DISPLAY', 'HOSPITALAR',
+  'CARTELA', 'SABOR', 'MENTA', 'MORANGO', 'LIMAO', 'LARANJA', 'ABACAXI', 'TUTTI', 'FRUTTI',
+  'CAPILAR', 'TOPICA', 'TOPICO', 'VAGINAL', 'OFTALMICO', 'NASAL', 'NOITE', 'UNIDADES',
+  'PASTILHA', 'PASTILHAS', 'SACHE', 'SACHES', 'COLIRIO', 'ELIXIR', 'LUBRIFICADO', 'PRESERVATIVO',
+  'SULFATO', 'SULFOMATO', 'CLORIDRATO', 'MALEATO', 'DIPROPIONATO', 'VALERATO', 'FOSFATO',
+  'BESILATO', 'SUCCINATO', 'SODICA', 'SODICO', 'POTASSICO', 'MONOIDRATADA', 'ACETATO',
+]);
+
+/**
+ * Corrige automaticamente erros de digitacao em nomes de medicamentos usando o catalogo oficial do Nexfar
+ * (ex: "HISSONGEX C/12 COMP" -> "HISCONGEX C/12 COMP").
+ */
+export function correctProductNameFromCatalog(termoBusca) {
+  if (!termoBusca || typeof termoBusca !== 'string') return termoBusca;
+  const { wordFreq, wordList } = getCatalogWordIndex();
+  if (!wordList.length) return termoBusca;
+
+  const parts = termoBusca.split(/(\s+|\+)/);
+  let changed = false;
+
+  const fixed = parts.map((part) => {
+    const clean = part
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase();
+    if (!/^[A-Z]{6,}$/.test(clean)) return part;
+    if (FUZZY_SKIP_WORDS.has(clean)) return part;
+    if (wordFreq.has(clean)) return part;
+    // Se ja e prefixo exato de alguma palavra do catalogo (ex: "BETAMET", "AMOXICIL"), nao mexe
+    if (wordList.some((w) => w.startsWith(clean))) return part;
+
+    const maxDist = clean.length >= 8 ? 2 : 1;
+    let bestWord = null;
+    let bestDist = maxDist + 1;
+    let bestFreq = 0;
+
+    for (const cand of wordList) {
+      if (cand[0] !== clean[0]) continue;
+      if (Math.abs(cand.length - clean.length) > maxDist) continue;
+      const d = levenshtein(clean, cand, maxDist);
+      if (d <= maxDist) {
+        const f = wordFreq.get(cand) || 0;
+        if (d < bestDist || (d === bestDist && f > bestFreq)) {
+          bestDist = d;
+          bestWord = cand;
+          bestFreq = f;
+        }
+      }
+    }
+
+    if (bestWord) {
+      changed = true;
+      return bestWord;
+    }
+    return part;
+  });
+
+  return changed ? fixed.join('') : termoBusca;
+}
+
+/**
+ * Retorna todos os preservativos Rilex C/3 do catalogo oficial do Nexfar
+ * (usado quando o cliente pede "preservativo todos" / "todos os preservativos").
+ */
+export function getAllRilexCondoms() {
+  const items = getCatalogItems();
+  return items
+    .filter((it) => {
+      const n = norm(it.nome);
+      return (
+        n.startsWith('PRESERVATIVO RILEX ') &&
+        /\bC\s+3\s+(?:UND|UNID)\b/.test(n) &&
+        !n.includes('SACHES')
+      );
+    })
+    .map((it) => ({
+      ean: it.ean,
+      nome: it.nome,
+      lab: it.lab || 'RILEX',
+    }));
 }
 
 /**
@@ -64,21 +212,30 @@ export function resolveFromNexfarCatalog(termoBusca, { ehPrincipioAtivo = false,
   const wantGts = /\b(GTS|GOTA|GOTAS)\b/.test(qNorm);
   const wantXrp = /\b(XRP|XPE|XAROPE|LIQ|SOL|SUSP)\b/.test(qNorm);
   const wantCp = /\b(CP|COMP|COMPRIMIDO|COMPRIMIDOS|CPRS|CAP|CAPS)\b/.test(qNorm);
-  const wantCreme = /\b(CREME|POMADA|POM|GEL)\b/.test(qNorm);
+  const wantCreme = /\b(CREME|CR)\b/.test(qNorm);
+  const wantPomada = /\b(POMADA|POM)\b/.test(qNorm);
+  const wantGel = /\bGEL\b/.test(qNorm);
   const wantInj = /\b(INJ|INJETAVEL|AMP|AMPOLA)\b/.test(qNorm);
+  const wantColirio = /\b(COL|COLIRIO|OFT|OFTALMICO)\b/.test(qNorm);
 
   const formSkip = new Set([
     'GTS', 'GOTA', 'GOTAS', 'XRP', 'XPE', 'XAROPE', 'CP', 'CPRS', 'COMP', 'CAPS',
-    'CREME', 'POMADA', 'GEL', 'INJ', 'INJETAVEL', 'AMP', 'AMPOLA', 'GEN', 'GENERICO', 'SIMILAR',
+    'CREME', 'CR', 'POMADA', 'POM', 'GEL', 'INJ', 'INJETAVEL', 'AMP', 'AMPOLA', 'GEN', 'GENERICO', 'SIMILAR',
+    'COL', 'COLIRIO', 'OFT', 'OFTALMICO', 'OFTALMOLOGICO', 'SOL', 'SUSP',
+    'PASTILHA', 'PASTILHAS', 'PAST', 'SPRAY', 'FLACONETE', 'FLACONETES', 'BILHOES', 'BILHAO',
+    'ENANTATO', 'ENAN', 'VALERATO', 'VAL', 'ACETOFENIDA', 'CLORIDRATO', 'CLOR',
+    'MALEATO', 'MAL', 'SULFATO', 'SULFOMATO', 'SULFAT', 'SULF', 'DIPROPIONATO', 'DIPRO', 'DIPR', 'FOSFATO',
   ]);
   const mainWords = words.filter((w) => !/^\d+$/.test(w) && !formSkip.has(w));
   if (!mainWords.length) return [];
 
+  const isCombo = termoBusca.includes('+');
   let candidates = items.filter((it) => {
     const titleNorm = norm(it.nome);
-    // Todos os termos principais precisam bater (por prefixo de 5 letras em palavras longas)
+    // Todos os termos principais precisam bater (4 letras em associacoes com "+", 7 em palavras longas)
+    const prefLen = isCombo ? 4 : 7;
     for (const mw of mainWords) {
-      const pref = mw.length >= 5 ? mw.slice(0, 5) : mw;
+      const pref = mw.length >= prefLen ? mw.slice(0, prefLen) : mw;
       if (!titleNorm.includes(pref)) return false;
     }
     for (const d of dosageNums) {
@@ -92,16 +249,24 @@ export function resolveFromNexfarCatalog(termoBusca, { ehPrincipioAtivo = false,
       wantGts &&
       !/\b(GTS|GOTA|GOTAS)\b/.test(titleNorm) &&
       !(/\b(SOL\s*ORAL|SOL|SUSP)\b/.test(titleNorm) && /\b(10|15|20|30)\s*ML\b/.test(titleNorm)) &&
-      !(/\b(10|15|20)\s*ML\b/.test(titleNorm) && !/\b(XRP|XPE|XAROPE|AMP|AMPOLA|INJ|SPRAY|CREME|POMADA)\b/.test(titleNorm))
+      !(/\b(10|15|20|30)\s*ML\b/.test(titleNorm) && !/\b(XRP|XPE|XAROPE|AMP|AMPOLA|INJ|SPRAY|CREME|POMADA)\b/.test(titleNorm))
     ) return false;
     if (wantXrp && !/\b(XRP|XPE|XAROPE|SOL|SUSP|ML|LIQ)\b/.test(titleNorm)) return false;
     if (wantCp && (!/\b(CPRS|CPR|COMP|CAP|CAPS|DRG)\b/.test(titleNorm) || /\b(GTS|GOTAS|XRP|XPE|CREME)\b/.test(titleNorm))) return false;
-    if (wantCreme && !/\b(CREME|CR|POMADA|POM|GEL)\b/.test(titleNorm)) return false;
+    if (wantCreme && (!/\b(CREME|CR)\b/.test(titleNorm) || /\b(POMADA|POM|GEL)\b/.test(titleNorm))) return false;
+    if (wantPomada && (!/\b(POMADA|POM)\b/.test(titleNorm) || /\b(CREME|CR|GEL)\b/.test(titleNorm))) return false;
+    if (wantGel && (!/\bGEL\b/.test(titleNorm) || /\b(CREME|CR|POMADA|POM)\b/.test(titleNorm))) return false;
     if (wantInj && !/\b(INJ|AMP|AMPOLA|SERINGA|ML)\b/.test(titleNorm)) return false;
+    if (wantColirio && !/\b(OFT|COLIRIO|SOL\s*OFT|5\s*ML|10\s*ML|15\s*ML)\b/.test(titleNorm)) return false;
     return true;
   });
 
   if (!candidates.length) return [];
+
+  if (!isCombo) {
+    const nonCombo = candidates.filter((c) => !c.nome.includes('+'));
+    if (nonCombo.length) candidates = nonCombo;
+  }
 
   if (ehPrincipioAtivo) {
     const gen = candidates.filter((c) => norm(c.categoria).includes('GENERICO'));
@@ -115,7 +280,7 @@ export function resolveFromNexfarCatalog(termoBusca, { ehPrincipioAtivo = false,
   }
 
   if (labNorm) {
-    const byLab = candidates.filter((c) => norm(c.lab).includes(labNorm));
+    const byLab = candidates.filter((c) => matchesLabName(c.lab, laboratorio));
     if (byLab.length) candidates = byLab;
   }
 
@@ -144,12 +309,25 @@ export function resolveExactEanForLab(termoBusca, laboratorio, { ehPrincipioAtiv
   const items = getCatalogItems();
   if (!items.length || !termoBusca) return null;
 
+  termoBusca = correctProductNameFromCatalog(termoBusca);
   const qNorm = norm(termoBusca);
   const labNorm = norm(laboratorio);
 
-  // Apelidos especiais (ex: gen decongex -> BRONFENIRAMINA + FENILEFRINA)
-  const isDecongex = qNorm.includes('DECONGEX') || /\b(BRONF|BROMF|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(qNorm);
-  const isDiprospan = qNorm.includes('DIPROSPAN') || (qNorm.includes('BETAMETASONA') && qNorm.includes('DIPROPIONATO'));
+  // Apelidos especiais (ex: gen decongex / mal de brofen -> BRONFENIRAMINA + FENILEFRINA)
+  const isDecongex =
+    qNorm.includes('DECONGEX') ||
+    /\b(BRONF|BROMF|BROFEN|BRONFENIRAMINA|BROMFENIRAMINA)\b/.test(qNorm);
+  const isNeogermina = qNorm.includes('NEOGERMINA');
+  const isNeopiridin = qNorm.includes('NEOPIRIDIN');
+  const isDiprospan =
+    qNorm.includes('DIPROSPAN') ||
+    (qNorm.includes('BETAMETASONA') &&
+      qNorm.includes('DIPROPIONATO') &&
+      !qNorm.includes('CETOCONAZOL') &&
+      !qNorm.includes('NEOMICIN') &&
+      !qNorm.includes('GENTAMICIN') &&
+      !qNorm.includes('SALICIL') &&
+      !/\b(CREME|CR|POMADA|POM|GEL|TOPICO|DERMAT)\b/.test(qNorm));
 
   const dosageNums = [...qNorm.matchAll(/\b(\d+)\s*(MG|ML|MCG|G|UI)\b/g)].map((m) => m[1]);
   if (/\b(FLAVONID|VENAFLON|DIOSMINA)\b/.test(qNorm)) {
@@ -164,8 +342,11 @@ export function resolveExactEanForLab(termoBusca, laboratorio, { ehPrincipioAtiv
   const wantGts = /\b(GTS|GOTA|GOTAS)\b/.test(qNorm);
   const wantXrp = /\b(XRP|XPE|XAROPE|LIQ|SOL|SUSP)\b/.test(qNorm);
   const wantCp = /\b(CP|COMP|COMPRIMIDO|COMPRIMIDOS|CPRS|CAP|CAPS)\b/.test(qNorm);
-  const wantCreme = /\b(CREME|POMADA|POM|GEL)\b/.test(qNorm);
+  const wantCreme = /\b(CREME|CR)\b/.test(qNorm);
+  const wantPomada = /\b(POMADA|POM)\b/.test(qNorm);
+  const wantGel = /\bGEL\b/.test(qNorm);
   const wantInj = /\b(INJ|INJETAVEL|AMP|AMPOLA)\b/.test(qNorm);
+  const wantColirio = /\b(COL|COLIRIO|OFT|OFTALMICO)\b/.test(qNorm);
 
   if (isDecongex) {
     if (wantCp && !packNum) packNum = '12';
@@ -176,23 +357,39 @@ export function resolveExactEanForLab(termoBusca, laboratorio, { ehPrincipioAtiv
   const formSkip = new Set([
     'DE', 'DA', 'DO', 'COM', 'PARA', 'C', 'MG', 'ML', 'MCG', 'UN', 'CX',
     'GTS', 'GOTA', 'GOTAS', 'XRP', 'XPE', 'XAROPE', 'CP', 'CPRS', 'COMP', 'CAPS',
-    'CREME', 'POMADA', 'GEL', 'INJ', 'INJETAVEL', 'AMP', 'AMPOLA', 'GEN', 'GENERICO', 'SIMILAR',
+    'CREME', 'CR', 'POMADA', 'POM', 'GEL', 'INJ', 'INJETAVEL', 'AMP', 'AMPOLA', 'GEN', 'GENERICO', 'SIMILAR',
+    'PASTILHA', 'PASTILHAS', 'PAST', 'SPRAY', 'FLACONETE', 'FLACONETES', 'BILHOES', 'BILHAO', 'BI', 'FR',
+    'SULFATO', 'SULFOMATO', 'SULFAT', 'SULF', 'DIPROPIONATO', 'DIPRO', 'DIPR',
   ]);
   const mainWords = qNorm
     .split(' ')
     .filter((w) => w.length >= 2 && !/^\d+$/.test(w) && !formSkip.has(w));
 
-  let pool = labNorm ? items.filter((it) => norm(it.lab).includes(labNorm) && it.ean?.length === 13) : items.filter((it) => it.ean?.length === 13);
+  let pool = labNorm ? items.filter((it) => matchesLabName(it.lab, laboratorio) && it.ean?.length === 13) : items.filter((it) => it.ean?.length === 13);
 
   let candidates = pool.filter((it) => {
     const titleNorm = norm(it.nome);
     if (isDecongex) {
       if (!titleNorm.includes('BRONF') && !titleNorm.includes('HISCONGEX')) return false;
+    } else if (isNeogermina) {
+      if (!titleNorm.includes('NEOGERMINA')) return false;
+      const wantFlac = /\b(FLACONETE|FLACONETES|FR|5\s*ML|SUSP|2\s*BI|4\s*BI|BILH)\b/.test(qNorm);
+      const wantCaps = /\b(CAP|CAPS|CAPSULA|CAPSULAS|FLORA)\b/.test(qNorm);
+      if (wantFlac && !/\b(FR|5\s*ML|SUSP)\b/.test(titleNorm)) return false;
+      if (wantCaps && !/\b(CAPS|FLORA)\b/.test(titleNorm)) return false;
+      if (packNum && !new RegExp(`\\bC\\s+${packNum}\\b`).test(titleNorm)) return false;
+      return true;
+    } else if (isNeopiridin) {
+      if (!titleNorm.includes('NEOPIRIDIN')) return false;
+      const wantSpray = /\bSPRAY\b/.test(qNorm);
+      if (wantSpray) return /\bSPRAY\b/.test(titleNorm);
+      return /\b(C\s+12|PAST)\b/.test(titleNorm) && !/\bSPRAY\b/.test(titleNorm);
     } else if (isDiprospan) {
       if (!titleNorm.includes('BETAMETASONA') && !titleNorm.includes('DIPROSPAN')) return false;
     } else {
+      const prefLen = termoBusca.includes('+') ? 4 : 7;
       for (const mw of mainWords) {
-        const pref = mw.length >= 5 ? mw.slice(0, 5) : mw;
+        const pref = mw.length >= prefLen ? mw.slice(0, prefLen) : mw;
         if (!titleNorm.includes(pref)) return false;
       }
     }
@@ -207,12 +404,20 @@ export function resolveExactEanForLab(termoBusca, laboratorio, { ehPrincipioAtiv
     if (wantGts && !/\b(GTS|GOTA|GOTAS|20\s*ML)\b/.test(titleNorm)) return false;
     if (wantXrp && !/\b(XRP|XPE|XAROPE|SOL|SUSP|ML|LIQ|120\s*ML)\b/.test(titleNorm)) return false;
     if (wantCp && (!/\b(CPRS|CPR|COMP|CAP|CAPS|DRG)\b/.test(titleNorm) || /\b(GTS|GOTAS|XRP|XPE|CREME)\b/.test(titleNorm))) return false;
-    if (wantCreme && !/\b(CREME|CR|POMADA|POM|GEL)\b/.test(titleNorm)) return false;
+    if (wantCreme && (!/\b(CREME|CR)\b/.test(titleNorm) || /\b(POMADA|POM|GEL)\b/.test(titleNorm))) return false;
+    if (wantPomada && (!/\b(POMADA|POM)\b/.test(titleNorm) || /\b(CREME|CR|GEL)\b/.test(titleNorm))) return false;
+    if (wantGel && (!/\bGEL\b/.test(titleNorm) || /\b(CREME|CR|POMADA|POM)\b/.test(titleNorm))) return false;
     if (wantInj && !/\b(INJ|AMP|AMPOLA|SERINGA|ML)\b/.test(titleNorm)) return false;
+    if (wantColirio && !/\b(OFT|COLIRIO|SOL\s*OFT|5\s*ML|10\s*ML|15\s*ML)\b/.test(titleNorm)) return false;
     return true;
   });
 
   if (!candidates.length) return null;
+
+  if (!termoBusca.includes('+')) {
+    const nonCombo = candidates.filter((c) => !c.nome.includes('+'));
+    if (nonCombo.length) candidates = nonCombo;
+  }
 
   if (ehPrincipioAtivo || isDecongex) {
     const gen = candidates.filter((c) => norm(c.categoria).includes('GENERICO'));

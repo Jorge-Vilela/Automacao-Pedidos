@@ -53,19 +53,10 @@ export async function getBrowserContext() {
       args: [`--remote-debugging-port=${CDP_PORT}`, '--force-dark-mode'],
     };
 
-    const channelsToTry = ['chrome', 'msedge', undefined];
-    let lastErr = null;
-    for (const channel of channelsToTry) {
-      try {
-        return await chromium.launchPersistentContext(config.browserProfileDir, {
-          ...launchOpts,
-          ...(channel ? { channel } : {}),
-        });
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw lastErr;
+    return await chromium.launchPersistentContext(config.browserProfileDir, {
+      ...launchOpts,
+      channel: 'chrome',
+    });
   })();
 
   const ctx = await contextPromise;

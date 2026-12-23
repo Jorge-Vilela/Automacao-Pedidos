@@ -4,8 +4,21 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { config } from '../config.js';
 import { findByEan, findExactEanForMercadoFarmaTerm } from '../data/eanCatalog.js';
-import { isBrandOrSimilarInNexfar, getActiveIngredientForSimilar, resolveExactEanForLab } from '../data/nexfarCatalogIndex.js';
-import { STORE_TABLE_18, lookupNamedStore } from '../data/storeTable18.js';
+import {
+  isBrandOrSimilarInNexfar,
+  getActiveIngredientForSimilar,
+  resolveExactEanForLab,
+  correctProductNameFromCatalog,
+  getAllRilexCondoms,
+} from '../data/nexfarCatalogIndex.js';
+import {
+  STORE_TABLE_18,
+  STORE_TABLE_ROGERIO,
+  detectExplicitStoreGroup,
+  isPureStoreGroupLine,
+  lookupNamedStore,
+  lookupStore18ByHeader,
+} from '../data/storeTable18.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MF_CATALOG_PATH = path.resolve(__dirname, '../data/mercadoFarmaCatalog.json');
@@ -168,7 +181,12 @@ Regras obrigatorias:
 2. Extraia cada medicamento com sua quantidade exata (em caixas/unidades).
    - Em fotos de tabelas/planilhas, IGNORE completamente as linhas em branco, riscadas ou com traco.
 3. Crie um "termo_busca" limpo para pesquisa direta no sistema (sem girias como "cx", "un", "manda", corrigindo erros comuns de digitacao como "clavulonato" -> "CLAVULANATO", mantendo principio ativo/marca, associacoes com "+", concentracao e forma farmaceutica como CP, GTS, XRP, LIQUIDO, SACHE, CREME, ADULTO, INFANTIL, DIA, NOITE).
-   - Se o cliente pedir "Generica Diprospan" ou "Dipropionato de Betametasona + Fosfato Dissodico de Betametasona", coloque termo_busca = "DIPROSPAN" e eh_principio_ativo = true.
+   - Se o cliente pedir "Neolefrin Noite", coloque termo_busca = "NEOLEFRIN C/20 CPRS" e ean = "7896714265933".
+   - Se o cliente pedir "Colirio Teuto", mantenha o nome completo: termo_busca = "COLIRIO TEUTO", laboratorio = "TEUTO", eh_principio_ativo = false (NUNCA reduza para apenas "COLIRIO").
+   - Se o cliente pedir "Elixir colegorico" (especialmente com "1cx" ou "display"), coloque termo_busca = "ELIXIR COLEGORICO DISPLAY" (se tiver cx/display) ou "ELIXIR COLEGORICO", eh_principio_ativo = false.
+   - Se o cliente pedir "Resfegrip c/10" ou "Resfegripe c/10" (ou "1cx"), e o hospitalar: coloque termo_busca = "RESFEGRIPE HOSPITALAR 20X10", eh_principio_ativo = false.
+   - Se o cliente pedir "AgilgripDuo" / "Agiigrip Duo", padronize o nome como "AGIIGRIP DUO": se pedir "c/12" -> "AGIIGRIP DUO C/12"; se pedir "1cx" / "cx" / "hospitalar" / "25x6" / "c/150" -> "AGIIGRIP DUO HOSPITALAR 25X6", eh_principio_ativo = false.
+   - Se o cliente pedir "Gen Diprospan", "Generica Diprospan" ou "Dipropionato de Betametasona + Fosfato Dissodico de Betametasona", coloque termo_busca = "DIPROSPAN C/1 AMP" (padrao) e eh_principio_ativo = true; use "DIPROSPAN C/6 AMP" SOMENTE se o pedido pedir explicitamente "c/6 amp" / "6 amp".
    - Se o cliente pedir "Loperamida cartela", coloque termo_busca = "LOPERAMIDA CARTELA 50X4" e eh_principio_ativo = true.
 4. Destino (SEPARACAO AUTOMATICA):
    - Se a mensagem ou topo da folha disser "SO NEO" / "NEO QUIMICA" / "NEO", coloque somente_laboratorio = "NEO QUIMICA" e laboratorio = "NEO QUIMICA" em todos os itens do Nexfar.
@@ -242,12 +260,44 @@ async function generateJsonWithRetry(payloadBuilder) {
 }
 
 // EMS_MARCAS_BRANDS e MULTILAB_BRANDS carregados de src/data/mercadoFarmaCatalog.json no topo do arquivo
+function expandAllRilexCondoms(itens) {
+  const out = [];
+  for (const it of itens || []) {
+    const combined = `${it.nome_original || ''} ${it.termo_busca || ''}`
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase();
+    if (/\bPRESERVATIVOS?\b/.test(combined) && /\bTODOS?\b/.test(combined)) {
+      const allRilex = getAllRilexCondoms();
+      if (allRilex.length > 0) {
+        for (const r of allRilex) {
+          out.push({
+            nome_original: it.nome_original || r.nome,
+            termo_busca: r.nome,
+            quantidade: it.quantidade || 0,
+            laboratorio: 'RILEX',
+            destino: 'NEXFAR',
+            ean: r.ean,
+            eh_principio_ativo: false,
+            ambiguo: !it.quantidade || it.quantidade <= 0,
+            motivo_duvida: !it.quantidade || it.quantidade <= 0 ? 'Quantidade nao identificada' : '',
+          });
+        }
+        continue;
+      }
+    }
+    out.push(it);
+  }
+  return out;
+}
+
 const KNOWN_BRANDS = [
   ...EMS_MARCAS_BRANDS,
   ...MULTILAB_BRANDS,
   'NEOLEFRIN', 'FLOMICIN', 'HISTAMIN', 'DORMEC', 'TANDENE', 'FLAVONID', 'GRIPNEW',
-  'NEOGERMINA', 'NEOTOSS', 'DORONA', 'NEO FOLICO', 'COLIRIO NEO', 'ACCU FRESH', 'NEO FRESH',
+  'NEOGERMINA', 'NEOTOSS', 'DORONA', 'NEO FOLICO', 'COLIRIO NEO', 'COLIRIO TEUTO', 'ACCU FRESH', 'NEO FRESH',
   'REPOFLOR', 'CONFIRA', 'FERRONIL', 'SCAFLOGIN', 'NEXFLEN', 'TORSILAX', 'CORTICORTEN', 'DIPROSPAN',
+  'CELERG', 'TILEMAXY', 'COLEGORICO', 'ELIXIR COLEGORICO', 'AGIIGRIP',
 ];
 
 const LAB_HINTS = [
@@ -305,11 +355,15 @@ function extractOnlyManufacturer(rawText) {
  * Parser local deterministico em JS (100% gratuito e instantaneo) usado automaticamente
  * para pedidos em texto.
  */
-export function parseTextOrderLocally(rawText) {
+export function parseTextOrderLocally(rawText, options = {}) {
+  const effectiveGroup = options.storeGroup || detectExplicitStoreGroup(rawText) || 'ERICO_EDIPO';
   const { onlyLab, cleaned } = extractOnlyManufacturer((rawText || '').trim());
   const cleanRaw = cleaned;
 
   const lines = cleanRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length >= 3 && isPureStoreGroupLine(lines[0]) && lookupStore18ByHeader(lines[1], effectiveGroup)) {
+    lines.shift();
+  }
 
   let razaoSocial = '';
   let cnpj = '';
@@ -382,6 +436,7 @@ export function parseTextOrderLocally(rawText) {
   for (const seg of expandedSegments) {
     let quantidade = 0;
     let body = seg;
+    const hasCxHint = /\(\s*\d{1,4}\s*(?:cx|caixas?)\s*\)|\b\d{1,4}\s*(?:cx|caixas?)\b/i.test(seg);
 
     // 0. Quantidade entre parenteses: "Neomicina+bacitracina (6) pharlab" ou "Tiabendazol pom (4)"
     const parenQty = body.match(/\(\s*(\d{1,4})\s*(?:cx|caixas|un|unidades)?\s*\)/i);
@@ -407,11 +462,29 @@ export function parseTextOrderLocally(rawText) {
     body = body
       .replace(/\bhctz\b/gi, 'HIDROCLOROTIAZIDA')
       .replace(/\bhidrocloratiazida\b/gi, 'HIDROCLOROTIAZIDA')
+      .replace(/\bolmesa\b/gi, 'OLMESARTANA')
+      .replace(/\bcerleg\b/gi, 'CELERG')
+      .replace(/\bt[iy]lemax[iy]?\b/gi, 'TILEMAXY')
       .replace(/\bpropanolol\b/gi, 'PROPRANOLOL')
       .replace(/\bclavulonato\b/gi, 'CLAVULANATO')
       .replace(/\bpreservativos\b/gi, 'PRESERVATIVO')
       .replace(/\btutti[\s-]*fruit[ti]?\b/gi, 'TUTTI FRUTTI')
-      .replace(/\blubrificad[ao]s?\b/gi, 'LUBRIFICADO');
+      .replace(/\blubrificad[ao]s?\b/gi, 'LUBRIFICADO')
+      .replace(/\bresfegrip\b/gi, 'RESFEGRIPE')
+      .replace(/\bag[il]{1,2}grip\s*duo\b/gi, 'AGIIGRIP DUO');
+
+    if (/\bRESFEGRIPE\b/i.test(body) && (/\bC\s*\/?\s*10\b/i.test(body) || hasCxHint)) {
+      body = body.replace(/\bC\s*\/?\s*10\b/gi, '').replace(/\s+/g, ' ').trim() + ' HOSPITALAR 20X10';
+    }
+    if (/\bAGIIGRIP\s+DUO\b/i.test(body) && hasCxHint && !/\bC\s*\/?\s*12\b/i.test(body) && !/\b(HOSP|25X6|150)\b/i.test(body)) {
+      body = `${body} HOSPITALAR 25X6`;
+    }
+    if (/\bCOLEGORIC/i.test(body) && hasCxHint && !/\bDISPLAY\b/i.test(body)) {
+      body = `${body} DISPLAY`;
+    }
+
+    // Correcao automatica de grafia usando o catalogo oficial do Nexfar (ex: HISSONGEX -> HISCONGEX)
+    body = correctProductNameFromCatalog(body);
 
     const bodyNoAccents = body.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     let laboratorio = '';
@@ -419,6 +492,11 @@ export function parseTextOrderLocally(rawText) {
       // Evita confundir "NEO" dentro de nomes de marca como "NEO FOLICO", "NEO BRASIL", "NEO FRESH"
       if (labName === 'NEO QUIMICA' && /\bNEO\s*(FOLICO|BRASIL|FRESH|TOSS|GERMINA|LEFRIN)\b/i.test(bodyNoAccents)) {
         continue;
+      }
+      // "COLIRIO TEUTO" e o nome completo do produto: guarda o laboratorio TEUTO sem apagar "TEUTO" do nome!
+      if (labName === 'TEUTO' && /\bCOLIRIO\s+TEUTO\b/i.test(bodyNoAccents)) {
+        laboratorio = 'TEUTO';
+        break;
       }
       if (rx.test(bodyNoAccents)) {
         laboratorio = labName;
@@ -447,12 +525,30 @@ export function parseTextOrderLocally(rawText) {
 
     let termoBusca = eanEntry
       ? eanEntry.produto.toUpperCase()
-      : upperBody.replace(/\b(CAIXAS|CAIXA|CX|UNIDADES|UN)\b/g, ' ').replace(/\s+/g, ' ').trim();
+      : upperBody.replace(/\(\s*\)/g, ' ').replace(/\b(CAIXAS|CAIXA|CX|UNIDADES|UN)\b/g, ' ').replace(/\s+/g, ' ').trim();
     if (matchedMfBrand) {
       termoBusca = normalizeBrandSpelling(termoBusca, matchedMfBrand);
     }
-    if (/GENERICA?\s+DIPROSPAN/i.test(upperBody)) {
-      termoBusca = 'DIPROSPAN';
+    if (/\bGEN(?:ERIC[AO]?)?\s+DIPROSPAN\b/i.test(upperBody)) {
+      termoBusca = /\b(?:C\s*\/?\s*6|COM\s+6|6\s*AMP)/i.test(upperBody)
+        ? 'DIPROSPAN C/6 AMP'
+        : 'DIPROSPAN C/1 AMP';
+    } else if (/\bNEOLEFRIN\b/i.test(upperBody) && /\bNOITE\b/i.test(upperBody)) {
+      termoBusca = 'NEOLEFRIN C/20 CPRS';
+      ean = '7896714265933';
+    } else if (/\bCELERG\b/i.test(upperBody)) {
+      destino = 'NEXFAR';
+      if (/\b(XRP|XPE|XAROPE|LIQ|LIQUIDO|SOL|SUSP)\b/i.test(upperBody)) {
+        termoBusca = 'CELERG XPE C/120ML';
+        ean = '7896004706559';
+      } else {
+        termoBusca = 'CELERG C/20 CPRS';
+        ean = '7896004706528';
+      }
+    } else if (/\bTILEMAXY\b/i.test(upperBody) && /\b(INF|INFANTIL)\b/i.test(upperBody)) {
+      destino = 'NEXFAR';
+      termoBusca = 'TILEMAXY INF SUS 160MG/5ML C/60ML';
+      ean = '7899470808321';
     } else if (/(?:GEN(?:ERICO)?\s+(?:DO\s+)?EXPEC|EXPEC\s+GEN(?:ERICO)?|OXOMEMAZ|CLOR\s+DE\s+OXOME)/i.test(upperBody)) {
       termoBusca = 'CLOR DE OXOME+IOD DE POT+BENZ DE SOD+GUAIFENESINA';
       ean = '7896004796352';
@@ -515,7 +611,7 @@ export function parseTextOrderLocally(rawText) {
       Boolean(ean) ||
       KNOWN_BRANDS.some((b) => upperBody.includes(b)) ||
       isBrandOrSimilarInNexfar(termoBusca);
-    const ehPrincipioAtivo = !isKnownBrand || /GENERICA?\s+DIPROSPAN/i.test(upperBody);
+    const ehPrincipioAtivo = !isKnownBrand || /\bGEN(?:ERIC[AO]?)?\s+DIPROSPAN\b/i.test(upperBody);
 
     itens.push({
       nome_original: seg,
@@ -530,19 +626,31 @@ export function parseTextOrderLocally(rawText) {
     });
   }
 
-  if (!cnpj && razaoSocial) {
-    const knownNamed = lookupNamedStore(razaoSocial);
-    if (knownNamed) {
-      cnpj = knownNamed.cnpj;
+  let store18Obs = '';
+  if (razaoSocial) {
+    const store18Match = lookupStore18ByHeader(razaoSocial, effectiveGroup);
+    if (store18Match && !store18Match.trailing) {
+      razaoSocial = store18Match.store.razao_social;
+      cnpj = cnpj || store18Match.store.cnpj;
+      store18Obs = `${store18Match.store.grupo} — Loja #${store18Match.store.num}`;
+    } else if (!cnpj) {
+      const knownNamed = lookupNamedStore(razaoSocial);
+      if (knownNamed) {
+        cnpj = knownNamed.cnpj;
+      }
     }
   }
+
+  const obsParts = [];
+  if (store18Obs) obsParts.push(store18Obs);
+  if (onlyLab) obsParts.push(`Filtro ativo: SOMENTE ${onlyLab} (JS local)`);
 
   return {
     razao_social: razaoSocial,
     cnpj,
     somente_laboratorio: onlyLab,
-    observacoes: onlyLab ? `Filtro ativo: SOMENTE ${onlyLab} (JS local)` : '',
-    itens,
+    observacoes: obsParts.join(' | '),
+    itens: expandAllRilexCondoms(itens),
   };
 }
 
@@ -555,7 +663,7 @@ export function parseTextOrderLocally(rawText) {
 export async function parseOrder(input) {
   // Pedidos em texto vao direto pelo parser JavaScript local!
   if (!input.mediaBuffer && input.text?.trim()) {
-    const localParsed = parseTextOrderLocally(input.text);
+    const localParsed = parseTextOrderLocally(input.text, { storeGroup: input.storeGroup });
     if (localParsed.itens.length > 0) {
       return localParsed;
     }
@@ -598,12 +706,24 @@ export async function parseOrder(input) {
 function enrichGeminiOrder(order) {
   if (!order || !Array.isArray(order.itens)) return order;
 
-  // Normaliza loja conhecida (JIE, MEG 1..4, LE, Farmacia Lucena, etc.) e preenche CNPJ salvo
-  const knownStore = lookupNamedStore(order.razao_social || '');
-  if (knownStore) {
-    order.razao_social = knownStore.razao_social;
-    if (!order.cnpj && knownStore.cnpj) {
-      order.cnpj = knownStore.cnpj;
+  // Normaliza loja numerada (Loja 01..18 / LJ 01..18) ou loja conhecida (JIE, MEG 1..4, LE, Farmacia Lucena, etc.)
+  const store18Match = lookupStore18ByHeader(order.razao_social || '');
+  if (store18Match && !store18Match.trailing) {
+    order.razao_social = store18Match.store.razao_social;
+    if (!order.cnpj && store18Match.store.cnpj) {
+      order.cnpj = store18Match.store.cnpj;
+    }
+    const storeTag = `Loja #${store18Match.store.num}`;
+    if (!order.observacoes || !order.observacoes.includes(storeTag)) {
+      order.observacoes = [storeTag, order.observacoes || ''].filter(Boolean).join(' | ');
+    }
+  } else {
+    const knownStore = lookupNamedStore(order.razao_social || '');
+    if (knownStore) {
+      order.razao_social = knownStore.razao_social;
+      if (!order.cnpj && knownStore.cnpj) {
+        order.cnpj = knownStore.cnpj;
+      }
     }
   }
 
@@ -632,7 +752,42 @@ function enrichGeminiOrder(order) {
       laboratorio = 'MULTILAB';
     }
 
-    if (/(?:GEN(?:ERICO)?\s+(?:DO\s+)?EXPEC|EXPEC\s+GEN(?:ERICO)?|OXOMEMAZ)/i.test(combinedUpper)) {
+    let forceGeneric = false;
+    termoBusca = correctProductNameFromCatalog(termoBusca)
+      .replace(/\bRESFEGRIP\b/gi, 'RESFEGRIPE')
+      .replace(/\bRIFORTRAT\b/gi, 'RIFOTRAT')
+      .replace(/\bAG[IL]{1,2}GRIP\s*DUO\b/gi, 'AGIIGRIP DUO');
+
+    if (/\bOLMESA\b/i.test(termoBusca)) {
+      termoBusca = termoBusca.replace(/\bOLMESA\b/gi, 'OLMESARTANA');
+    }
+    if (/\b(CERLEG|CELERG)\b/i.test(combinedUpper)) {
+      destino = 'NEXFAR';
+      if (/\b(XRP|XPE|XAROPE|LIQ|LIQUIDO|SOL|SUSP)\b/i.test(combinedUpper)) {
+        termoBusca = 'CELERG XPE C/120ML';
+        ean = '7896004706559';
+      } else {
+        termoBusca = 'CELERG C/20 CPRS';
+        ean = '7896004706528';
+      }
+    } else if (/\bT[IY]LEMAX[IY]?\b/i.test(combinedUpper) && /\b(INF|INFANTIL)\b/i.test(combinedUpper)) {
+      destino = 'NEXFAR';
+      termoBusca = 'TILEMAXY INF SUS 160MG/5ML C/60ML';
+      ean = '7899470808321';
+    } else if (/\bNEOLEFRIN\b/i.test(combinedUpper) && /\bNOITE\b/i.test(combinedUpper)) {
+      termoBusca = 'NEOLEFRIN C/20 CPRS';
+      ean = '7896714265933';
+      destino = 'NEXFAR';
+    } else if (
+      /\bGEN(?:ERIC[AO]?)?\s+DIPROSPAN\b/i.test(combinedUpper) ||
+      (it.eh_principio_ativo && /\bDIPROSPAN\b/i.test(combinedUpper))
+    ) {
+      termoBusca = /\b(?:C\s*\/?\s*6|COM\s+6|6\s*AMP)/i.test(combinedUpper)
+        ? 'DIPROSPAN C/6 AMP'
+        : 'DIPROSPAN C/1 AMP';
+      destino = 'NEXFAR';
+      forceGeneric = true;
+    } else if (/(?:GEN(?:ERICO)?\s+(?:DO\s+)?EXPEC|EXPEC\s+GEN(?:ERICO)?|OXOMEMAZ)/i.test(combinedUpper)) {
       termoBusca = 'CLOR DE OXOME+IOD DE POT+BENZ DE SOD+GUAIFENESINA';
       ean = '7896004796352';
       destino = 'NEXFAR';
@@ -673,10 +828,11 @@ function enrichGeminiOrder(order) {
       laboratorio,
       destino,
       ean,
-      eh_principio_ativo: isKnownBrand ? false : Boolean(it.eh_principio_ativo),
+      eh_principio_ativo: forceGeneric ? true : isKnownBrand ? false : Boolean(it.eh_principio_ativo),
     };
   });
 
+  order.itens = expandAllRilexCondoms(order.itens);
   return order;
 }
 
@@ -693,7 +849,7 @@ export async function reviseOrder(currentOrder, instruction) {
     'Retorne o JSON completo atualizado aplicando exatamente a correcao solicitada.',
   ].join('\n');
 
-  return generateJsonWithRetry(() => ({
+  const revised = await generateJsonWithRetry(() => ({
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     config: {
       systemInstruction: SYSTEM_INSTRUCTION,
@@ -702,6 +858,7 @@ export async function reviseOrder(currentOrder, instruction) {
       temperature: 0.1,
     },
   }));
+  return enrichGeminiOrder(revised);
 }
 
 const CART_CHANGE_SCHEMA = {
@@ -807,6 +964,126 @@ const GRID_18_SCHEMA = {
   },
   required: ['eh_grade_18', 'lojas'],
 };
+
+/**
+ * Detecta se a mensagem contem apenas lojas numeradas de 1 a 5 sem especificar
+ * se pertencem a rede ERICO/EDIPO ou ROGERIO.
+ */
+export function detectAmbiguousNumberedStores(text) {
+  if (!text || typeof text !== 'string') return null;
+  if (detectExplicitStoreGroup(text)) return null;
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const qtyPrefixRx = /^\d{1,4}(?:\s*[-–]\s*|\s+)[A-Za-zÀ-ÿ]/;
+  const nums = [];
+
+  for (const line of lines) {
+    const match = lookupStore18ByHeader(line, 'ERICO_EDIPO');
+    if (!match) continue;
+    const trailing = match.trailing || '';
+    const trailingIsQty = Boolean(trailing) && qtyPrefixRx.test(trailing);
+    if (!trailing || trailingIsQty) {
+      if (!nums.includes(match.store.num)) {
+        nums.push(match.store.num);
+      }
+    }
+  }
+
+  if (nums.length === 0 || nums.some((n) => n > 5)) return null;
+
+  return {
+    nums,
+    ericoStores: nums.map((n) => STORE_TABLE_18[n]),
+    rogerioStores: nums.map((n) => STORE_TABLE_ROGERIO[n]),
+  };
+}
+
+/**
+ * Detecta e separa mensagens de texto com multiplas lojas numeradas (ERICO/EDIPO 1..18 ou ROGERIO 1..5).
+ * Retorna null se houver menos de 2 lojas validas (para seguir o fluxo normal de 1 pedido).
+ */
+export function parseMultiStoreText(text, options = {}) {
+  if (!text || typeof text !== 'string') return null;
+
+  const effectiveGroup = options.storeGroup || detectExplicitStoreGroup(text) || 'ERICO_EDIPO';
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const qtyPrefixRx = /^\d{1,4}(?:\s*[-–]\s*|\s+)[A-Za-zÀ-ÿ]/;
+  const globalPrefixLines = [];
+  const sections = [];
+  let current = null;
+
+  for (const line of lines) {
+    if (isPureStoreGroupLine(line)) continue;
+
+    const match = lookupStore18ByHeader(line, effectiveGroup);
+    const trailing = match?.trailing || '';
+    const trailingIsQty = Boolean(trailing) && qtyPrefixRx.test(trailing);
+    const trailingNorm = trailing
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase();
+    const storeRazao = (match?.store?.razao_social || '').toUpperCase();
+    const storeCnpj = (match?.store?.cnpj || '').toUpperCase();
+    const trailingMatchesStore =
+      Boolean(trailing) &&
+      ((storeRazao && trailingNorm.includes(storeRazao)) ||
+        (storeCnpj && trailingNorm.includes(storeCnpj)));
+
+    if (match && (!trailing || trailingIsQty || trailingMatchesStore)) {
+      current = { store: match.store, lines: [] };
+      sections.push(current);
+      if (trailingIsQty) {
+        current.lines.push(trailing);
+      }
+      continue;
+    }
+
+    if (!current) {
+      globalPrefixLines.push(line);
+    } else {
+      current.lines.push(line);
+    }
+  }
+
+  const validSections = sections.filter((s) => s.lines.length > 0);
+  if (validSections.length < 2) return null;
+
+  const stores = [];
+  for (const section of validSections) {
+    const { store } = section;
+    const headerLine = store.cnpj ? `${store.razao_social} ${store.cnpj}` : store.razao_social;
+    const syntheticLines = [headerLine, ...globalPrefixLines, ...section.lines];
+
+    const order = parseTextOrderLocally(syntheticLines.join('\n'), { storeGroup: effectiveGroup });
+    order.razao_social = store.razao_social;
+    if (store.cnpj) order.cnpj = store.cnpj;
+    const obsTag = `Pedido Multi-Lojas (${store.grupo}) — Loja #${store.num}`;
+    order.observacoes = [obsTag, order.observacoes || ''].filter(Boolean).join(' | ');
+
+    const label = store.cnpj
+      ? `#${store.num} ${store.razao_social} (${store.cnpj})`
+      : `#${store.num} ${store.razao_social}`;
+
+    if (order.itens.length > 0) {
+      stores.push({
+        num: store.num,
+        label,
+        order,
+      });
+    }
+  }
+
+  if (stores.length < 2) return null;
+  return { eh_grade_18: true, stores };
+}
 
 /**
  * Detecta e extrai uma foto de grade multi-lojas:
